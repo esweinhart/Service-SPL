@@ -204,6 +204,8 @@ running across Stop/Start. Guidance only; use a certified dosimeter for complian
   service items as a labelled lane along the top, **◆ markers** as yellow flags with their note, **⚠ alarms** as red
   lines, other events (target changes, resets, calibration, logging) as dotted lines, and the 🎯 target band.
   Hover any of them for the time and text; pick a row in *Markers & events* to highlight it on the graph.
+- **Zoom and scroll**: scroll wheel or trackpad pinch zooms around the pointer (or ＋ / －); drag the graph, swipe
+  sideways, Shift+wheel or use the scroll bar to move in time. **⏵ Back to live** (or double-click) follows the live end again.
 - **◆ Marker** or press **M**. **Shift+M** asks for a note ("Sermon", "Band in").
 - **Alarms**: each rule (metric + threshold) fires once when crossed: red banner, beep (optional), log entry. It
   re-arms 1 dB below. Metrics: LAS, LAeq 1 min, LAeq long, LCeq long, LCpeak, LAFmax, OSHA HC dose %, NIOSH dose %.

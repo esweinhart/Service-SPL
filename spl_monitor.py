@@ -2492,10 +2492,11 @@ class Session:
         return list(res.values())
 
 
-def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8, highlight=None):
+def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8, highlight=None, t_end=None, geo=None):
     """Draw the session time history into rect r (used on screen and in the PDF): level, 1-min Leq, the target
     band, service items along the top, markers (labelled), alarms and other events.
-    Returns [(x, y, tooltip)] hit spots for hover tips."""
+    window = seconds shown (0 = whole session), t_end = right edge (None = now). geo (a dict) gets the plot
+    area and time range, for zoom / scroll. Returns [(x, y, tooltip)] hit spots for hover tips."""
     hits = []
     r = QtCore.QRectF(r)
     p.save()
@@ -2508,9 +2509,9 @@ def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8, highlight
         p.drawText(r, QtCore.Qt.AlignCenter, "Session history appears here once the meter is running")
         p.restore()
         return hits
-    t1 = t[-1]
+    t1 = t[-1] if t_end is None else min(max(t_end, t[0] + min(window or 0, t[-1] - t[0])), t[-1])
     t0 = t[0] if not window else max(t[0], t1 - window)
-    sel = t >= t0
+    sel = (t >= t0) & (t <= t1)
     tt, la, l1 = t[sel], sess.col("LAeq1s")[sel], sess.col("LAeq1m")[sel]
     fin = la[np.isfinite(la)]
     spans = [(max(a, t0), min(b, t1 + 1), tg) for a, b, tg in sess.target_spans(t1 + 1) if b > t0 and a <= t1]
@@ -2523,17 +2524,19 @@ def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8, highlight
     g = r.adjusted(lm, 4, -4, -fm.height() - 4)
     x = lambda v: g.left() + (v - t0) / span * g.width()
     y = lambda v: g.bottom() - (min(max(v, lo), hi) - lo) / (hi - lo) * g.height()
+    if geo is not None:
+        geo.update(left=g.left(), width=g.width(), t0=t0, t1=t1, first=t[0], last=t[-1])
     for v in range(int(lo), int(hi) + 1, 10):
         p.setPen(QtGui.QPen(QtGui.QColor(T["grid"]), 1))
         p.drawLine(QtCore.QPointF(g.left(), y(v)), QtCore.QPointF(g.right(), y(v)))
         p.setPen(QtGui.QColor(T["dim"]))
         p.drawText(QtCore.QRectF(r.left(), y(v) - fm.height() / 2, lm - 4, fm.height()),
                    QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, str(v))
-    step = next(s for s in (60, 300, 600, 900, 1800, 3600, 7200, 14400, 86400) if span / s <= 8)
+    step = next(s for s in (10, 30, 60, 300, 600, 900, 1800, 3600, 7200, 14400, 86400) if span / s <= 8)
     tk = math.ceil(t0 / step) * step
     while tk <= t1:
         p.drawText(QtCore.QRectF(x(tk) - 40, g.bottom() + 2, 80, fm.height()), QtCore.Qt.AlignCenter,
-                   datetime.datetime.fromtimestamp(tk).strftime("%H:%M"))
+                   datetime.datetime.fromtimestamp(tk).strftime("%H:%M" if step >= 60 else "%H:%M:%S"))
         tk += step
     # target band(s): a soft green stripe between the target's low and high, for as long as it was selected
     bands = [(QtCore.QRectF(QtCore.QPointF(x(a), y(tg["hi"])), QtCore.QPointF(x(b), y(tg["lo"]))), tg)
@@ -2655,7 +2658,11 @@ def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8, highlight
 
 class SessionGraph(QtWidgets.QWidget):
     """The session panel's graph. Hover a marker, alarm, event or item for its time and text; picking a row in
-    the list highlights it here."""
+    the list highlights it here. Zoom: scroll wheel / pinch / ＋－. Scroll: drag, sideways swipe, shift+wheel or
+    the scroll bar. Double-click (or Live) goes back to following the live end."""
+    MIN_SPAN = 30
+    viewChanged = QtCore.Signal()
+
     def __init__(self, main):
         super().__init__()
         self.main = main
@@ -2663,20 +2670,119 @@ class SessionGraph(QtWidgets.QWidget):
         self.setMouseTracking(True)
         self.hits = []
         self.highlight = None
+        self.span = None          # zoomed width in seconds (None = the View menu's choice)
+        self.end = None           # right edge time (None = follow live)
+        self.geo = {}
+        self._drag = None
 
+    # --- view
+    def total(self):
+        t = self.main.session.col("time")
+        return (t[0], t[-1]) if len(t) >= 2 else (None, None)
+
+    def eff_span(self):
+        first, last = self.total()
+        whole = (last - first) if first is not None else 0
+        sp = self.span if self.span is not None else (self.main.cfg["session_view"] or whole)
+        return max(self.MIN_SPAN, min(sp, whole)) if whole else sp
+
+    def zoomed(self):
+        return self.span is not None or self.end is not None
+
+    def reset_view(self):
+        self.span = self.end = None
+        self.update(); self.viewChanged.emit()
+
+    def set_view(self, span, end):
+        first, last = self.total()
+        if first is None:
+            return
+        whole = last - first
+        span = max(self.MIN_SPAN, min(span, whole))
+        end = min(max(end, first + span), last)
+        self.span = None if span >= whole and not self.main.cfg["session_view"] else span
+        self.end = None if end >= last - 0.5 else end       # scrolled to the right edge: follow live again
+        self.update(); self.viewChanged.emit()
+
+    def cur_end(self):
+        first, last = self.total()
+        return last if self.end is None else self.end
+
+    def time_at(self, px):
+        g = self.geo
+        if not g or g["width"] <= 0:
+            return None
+        return g["t0"] + (px - g["left"]) / g["width"] * (g["t1"] - g["t0"])
+
+    def zoom(self, factor, px=None):
+        """factor < 1 zooms in. Keeps the time under px (default: the middle) where it is."""
+        first, _ = self.total()
+        if first is None:
+            return
+        sp, end = self.eff_span(), self.cur_end()
+        anchor = self.time_at(px) if px is not None else end - sp / 2
+        if anchor is None:
+            anchor = end - sp / 2
+        new = sp * factor
+        frac = (end - anchor) / sp if sp else 0.5
+        self.set_view(new, anchor + frac * new)
+
+    def pan(self, secs):
+        if self.total()[0] is not None:
+            self.set_view(self.eff_span(), self.cur_end() + secs)
+
+    # --- painting / input
     def paintEvent(self, _):
         p = QtGui.QPainter(self)
         c = self.main.cfg
+        self.geo = {}
         self.hits = paint_session_graph(p, self.rect().adjusted(2, 2, -2, -2), self.main.session,
-                                        c["session_view"], c["alarm"], c["alarm"] - c["warn_gap"],
-                                        highlight=self.highlight)
+                                        self.eff_span() if self.zoomed() else c["session_view"],
+                                        c["alarm"], c["alarm"] - c["warn_gap"], highlight=self.highlight,
+                                        t_end=self.end, geo=self.geo)
 
     def tip_at(self, pos):
         near = [(abs(hx - pos.x()) + 0.3 * abs(hy - pos.y()), tip) for hx, hy, tip in self.hits
                 if abs(hx - pos.x()) <= 6]
         return min(near)[1] if near else None
 
+    def wheelEvent(self, e):
+        d = e.angleDelta()
+        if e.modifiers() & QtCore.Qt.ShiftModifier and d.x() == 0:
+            d = QtCore.QPoint(d.y(), 0)                  # shift + wheel scrolls sideways
+        if abs(d.x()) > abs(d.y()):                      # sideways swipe / tilt: scroll in time
+            g = self.geo
+            if g and g["width"] > 0:
+                self.pan(-d.x() / 120 * 0.1 * (g["t1"] - g["t0"]))
+        elif d.y():
+            self.zoom(0.85 ** (d.y() / 120), e.position().x())
+        e.accept()                                       # don't scroll the panel at the same time
+
+    def event(self, e):
+        if e.type() == QtCore.QEvent.NativeGesture and e.gestureType() == QtCore.Qt.ZoomNativeGesture:
+            self.zoom(1 / max(0.2, 1 + e.value()), e.position().x())       # macOS trackpad pinch
+            return True
+        return super().event(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == QtCore.Qt.LeftButton and self.geo:
+            self._drag = (e.position().x(), self.cur_end(), self.eff_span())
+            self.setCursor(QtCore.Qt.ClosedHandCursor)
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+        self.unsetCursor()
+
+    def mouseDoubleClickEvent(self, e):
+        self.reset_view()
+
     def mouseMoveEvent(self, e):
+        if self._drag is not None and self.geo.get("width"):
+            x0, end0, sp = self._drag
+            secs = (e.position().x() - x0) / self.geo["width"] * sp
+            if abs(e.position().x() - x0) > 2:
+                self.set_view(sp, end0 - secs)
+            return
         tip = self.tip_at(e.position())
         if tip:
             QtWidgets.QToolTip.showText(e.globalPosition().toPoint(), tip, self)
@@ -3024,12 +3130,23 @@ class SessionPanel(QtWidgets.QWidget):
         self.view.currentTextChanged.connect(self._view)
         mk = QtWidgets.QPushButton("◆ Marker"); mk.setToolTip("Drop a marker (shortcut M)")
         mk.clicked.connect(lambda: main.add_marker())
+        self.graph = SessionGraph(main)
+        self.graph.viewChanged.connect(self.sync_scroll)
         new = QtWidgets.QPushButton("New session"); new.clicked.connect(lambda: main.new_session())
         ecsv = QtWidgets.QPushButton("Export CSV…"); ecsv.clicked.connect(lambda: main.export_csv())
         epdf = QtWidgets.QPushButton("PDF report…"); epdf.clicked.connect(lambda: main.export_pdf())
         sch = QtWidgets.QPushButton("Schedule…"); sch.setToolTip("Start and stop logging by time (e.g. every Sunday)")
         sch.clicked.connect(lambda: main.edit_schedule())
-        v.addWidget(flow_row(self.info, self.view, mk, new, ecsv, epdf, sch))
+        zin = QtWidgets.QPushButton("＋"); zin.setToolTip("Zoom in (or scroll the wheel / pinch on the graph)")
+        zout = QtWidgets.QPushButton("－"); zout.setToolTip("Zoom out")
+        self.live = QtWidgets.QPushButton("Live"); self.live.setToolTip("Back to following the live end "
+                                                                         "(or double-click the graph)")
+        for b_ in (zin, zout):
+            b_.setFixedWidth(34)
+        zin.clicked.connect(lambda: self.graph.zoom(0.5))
+        zout.clicked.connect(lambda: self.graph.zoom(2.0))
+        self.live.clicked.connect(lambda: self.graph.reset_view())
+        v.addWidget(flow_row(self.info, self.view, zin, zout, self.live, mk, new, ecsv, epdf, sch))
         meta = QtWidgets.QHBoxLayout()
         self.venue = QtWidgets.QLineEdit(c["venue"]); self.venue.setPlaceholderText("Venue / show / room")
         self.oper = QtWidgets.QLineEdit(c["operator"]); self.oper.setPlaceholderText("Operator")
@@ -3041,9 +3158,15 @@ class SessionPanel(QtWidgets.QWidget):
         split.setChildrenCollapsible(False)
         side_min = 150
         split.setHandleWidth(9)
-        self.graph = SessionGraph(main)
-        split.addWidget(self.graph)
-        self.graph.setMinimumWidth(120)
+        gw = QtWidgets.QWidget()
+        gl = QtWidgets.QVBoxLayout(gw); gl.setContentsMargins(0, 0, 0, 0); gl.setSpacing(0)
+        gl.addWidget(self.graph, 1)
+        self.scroll = QtWidgets.QScrollBar(QtCore.Qt.Horizontal)
+        self.scroll.setToolTip("Scroll through the session (drag the graph works too)")
+        self.scroll.valueChanged.connect(self._scrolled)
+        gl.addWidget(self.scroll)
+        split.addWidget(gw)
+        gw.setMinimumWidth(120)
         side_w = QtWidgets.QWidget(); side_w.setMinimumWidth(side_min)
         side = QtWidgets.QVBoxLayout(side_w); side.setContentsMargins(0, 0, 0, 0)
         side.addWidget(QtWidgets.QLabel("Markers & events"))
@@ -3088,7 +3211,33 @@ class SessionPanel(QtWidgets.QWidget):
 
     def _view(self, t):
         self.main.cfg["session_view"] = self.views[t]
-        self.graph.update()
+        self.graph.reset_view()
+
+    def sync_scroll(self):
+        """Scroll bar in whole seconds: range = session length − visible span, value = left edge."""
+        g = self.graph
+        first, last = g.total()
+        sb = self.scroll
+        sb.blockSignals(True)
+        if first is None:
+            sb.setRange(0, 0)
+        else:
+            sp = g.eff_span() if (g.zoomed() or self.main.cfg["session_view"]) else last - first
+            sb.setRange(0, int(max(0, last - first - sp)))
+            sb.setPageStep(int(max(1, sp)))
+            sb.setSingleStep(int(max(1, sp / 10)))
+            sb.setValue(int(g.cur_end() - sp - first))
+        sb.blockSignals(False)
+        sb.setVisible(sb.maximum() > 0)
+        self.live.setEnabled(g.zoomed())
+        self.live.setText("⏵ Back to live" if g.zoomed() else "Live")
+
+    def _scrolled(self, v):
+        g = self.graph
+        first, _ = g.total()
+        if first is not None:
+            sp = g.eff_span()
+            g.set_view(sp, first + v + sp)
 
     def _pick_event(self, it, _prev=None):
         self.graph.highlight = it.data(QtCore.Qt.UserRole) if it is not None else None
@@ -3153,6 +3302,7 @@ class SessionPanel(QtWidgets.QWidget):
                           f"{hms(n)} recorded  ·  {len(s.markers)} markers")
         if self.graph.isVisible():
             self.graph.update()
+            self.sync_scroll()
 
 
 # ---------------------------------------------------- calibration wizard ----
@@ -6752,6 +6902,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.session.targets.append((time.time(), self.active_target()))
         self.session.cal_info = self.active_profile().get("cal_info", "")
         self.session_panel.events.clear()
+        self.session_panel.graph.span = self.session_panel.graph.end = None
         self.alarm_armed = {}
         self.pco_panel.flagged = set()
         self.pco_panel.table.setRowCount(0)
