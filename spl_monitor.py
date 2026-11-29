@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -3911,7 +3911,10 @@ class MiniMeter(QtWidgets.QWidget):
         h = QtWidgets.QHBoxLayout(self)
         h.setContentsMargins(8, 6, 4, 6)
         self.thumb = Thumb(64)
-        h.addWidget(self.thumb)
+        tcol = QtWidgets.QVBoxLayout(); tcol.setSpacing(2); tcol.setContentsMargins(0, 0, 0, 0)
+        tcol.addWidget(self.thumb, 0, QtCore.Qt.AlignHCenter)
+        self.rec_slot = tcol
+        h.addLayout(tcol)
         col = QtWidgets.QVBoxLayout(); col.setSpacing(0)
         self.val = QtWidgets.QLabel("--.-")
         self.val.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
@@ -3929,6 +3932,12 @@ class MiniMeter(QtWidgets.QWidget):
         self.pin.toggled.connect(self.set_on_top)
         big = QtWidgets.QToolButton(); big.setText("⤢"); big.setToolTip("Back to full view")
         big.clicked.connect(main.exit_mini)
+        self.rec = QtWidgets.QLabel("● REC"); self.rec.setToolTip("Logging")
+        self.rec.setStyleSheet("color:#ffffff; background:#d42a2a; border-radius:7px; font-size:7pt; "
+                               "font-weight:700; padding:1px 4px;")
+        self.rec.hide()
+        self.rec.setAlignment(QtCore.Qt.AlignCenter)
+        self.rec_slot.addWidget(self.rec, 0, QtCore.Qt.AlignHCenter)
         btns.addWidget(self.pin); btns.addWidget(big); btns.addStretch()
         h.addLayout(btns)
         self.setFixedSize(290, 84)
@@ -3945,7 +3954,7 @@ class MiniMeter(QtWidgets.QWidget):
     def set_target_note(self, text, color):
         if bool(text) != self.tgt.isVisible():
             self.tgt.setVisible(bool(text))
-            self.setFixedSize(290, 100 if text else 84)
+            self.setFixedSize(290, 100 if text or self.rec.isVisible() else 84)
         self.tgt.setText(text)
         self.tgt.setStyleSheet(f"color:{color}; font-size:9pt; font-weight:600; background:transparent;")
 
@@ -3967,6 +3976,14 @@ class MiniMeter(QtWidgets.QWidget):
         if show:
             self.show()
         self.main.save_cfg()
+
+    def set_rec(self, on):
+        if on != self.rec.isVisible():
+            self.rec.setVisible(on)
+            if on and not self.tgt.isVisible():
+                self.setFixedSize(290, 100)       # room for the REC pill under the thumb
+            elif not on and not self.tgt.isVisible():
+                self.setFixedSize(290, 84)
 
     def update_view(self, value, color, state, sub):
         self.val.setText(fmt(value))
@@ -4549,6 +4566,14 @@ def paint_meter_card(p, r, d, transparent=False):
     frac = min(max((lv - 40) / 80, 0), 1)
     p.setBrush(QtGui.QColor(d.get("color", "#3ddc84")))
     p.drawRoundedRect(QtCore.QRectF(br.left(), br.top(), br.width() * frac, br.height()), 4, 4)
+    if d.get("rec"):              # logging: a red "● REC" pill in the top-right corner
+        f3 = QtGui.QFont("Helvetica"); f3.setBold(True); f3.setPixelSize(max(10, int(H * 0.07))); p.setFont(f3)
+        txt = "● REC"
+        tw = QtGui.QFontMetricsF(f3).horizontalAdvance(txt) + H * 0.05
+        pill = QtCore.QRectF(r.right() - pad * 0.6 - tw, r.top() + H * 0.04, tw, H * 0.1)
+        p.setPen(QtCore.Qt.NoPen); p.setBrush(QtGui.QColor("#d42a2a")); p.drawRoundedRect(pill, pill.height() / 2,
+                                                                                         pill.height() / 2)
+        p.setPen(QtGui.QColor("#ffffff")); p.drawText(pill, QtCore.Qt.AlignCenter, txt)
     p.restore()
 
 
@@ -4582,7 +4607,7 @@ class ScheduleDialog(QtWidgets.QDialog):
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Logging schedule")
-        self.setMinimumWidth(820)
+        self.setMinimumWidth(1180)
         self.setMinimumHeight(320)
         self.cfg = cfg
         v = QtWidgets.QVBoxLayout(self)
@@ -4590,12 +4615,15 @@ class ScheduleDialog(QtWidgets.QDialog):
                                  "automatically if it isn't running. Leave Date empty to repeat every week.")
         intro.setWordWrap(True)
         v.addWidget(intro)
-        self.table = QtWidgets.QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(["On", "Days", "Date (one-off)", "Start", "Stop",
-                                              "New session + report", ""])
+        self.table = QtWidgets.QTableWidget(0, 9)
+        self.table.setHorizontalHeaderLabels(["On", "Service name", "Planning Center folder", "Days",
+                                              "Date (one-off)", "Start", "Stop", "New session + report", ""])
+        # Planning Center service types (folders), from the Planning Center panel once it's connected
+        pco = getattr(parent, "pco_panel", None)
+        self.folders = [(pco.st.itemData(i), pco.st.itemText(i)) for i in range(pco.st.count())] if pco else []
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
-        hh.setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
+        hh.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
         v.addWidget(self.table, 1)
@@ -4622,6 +4650,22 @@ class ScheduleDialog(QtWidgets.QDialog):
         self.table.insertRow(r)
         on = QtWidgets.QCheckBox(); on.setChecked(e.get("on", True))
         self.table.setCellWidget(r, 0, self._centered(on))
+        name = QtWidgets.QLineEdit(e.get("name", "")); name.setPlaceholderText("e.g. Classic Service")
+        name.setMinimumWidth(140)
+        name.setToolTip("Names the session: the Date / Service box becomes \"11.29.2026 Classic Service\" and the "
+                        "log CSV, PDF report and session CSV file names end with it")
+        self.table.setCellWidget(r, 1, name)
+        fold = QtWidgets.QComboBox()
+        fold.addItem("—", None)
+        for fid, fname in self.folders:
+            fold.addItem(f"{fname} · upcoming plan", fid)
+        if e.get("pco_st") and fold.findData(e["pco_st"]) < 0:     # saved, but Planning Center isn't connected now
+            fold.addItem(f"{e.get('pco_st_name') or e['pco_st']} · upcoming plan", e["pco_st"])
+        fold.setCurrentIndex(max(0, fold.findData(e.get("pco_st"))))
+        fold.setToolTip("When this window starts, pick this Planning Center folder's plan for today (or the next "
+                        "one) and follow it Live. " + ("" if self.folders else
+                                                        "Connect Planning Center in its panel to list your folders."))
+        self.table.setCellWidget(r, 2, fold)
         days = QtWidgets.QWidget(); h = QtWidgets.QHBoxLayout(days); h.setContentsMargins(4, 2, 4, 2); h.setSpacing(3)
         sel = e.get("days", [6])
         days.buttons = []
@@ -4633,28 +4677,28 @@ class ScheduleDialog(QtWidgets.QDialog):
                               f"QToolButton:checked {{ background:{T['accent']}; border-color:{T['accent']}; "
                               "color:#ffffff; }")
             h.addWidget(btn); days.buttons.append(btn)
-        self.table.setCellWidget(r, 1, days)
+        self.table.setCellWidget(r, 3, days)
         date = QtWidgets.QLineEdit(e.get("date", "")); date.setPlaceholderText("YYYY-MM-DD")
-        self.table.setCellWidget(r, 2, date)
-        for c, key, dflt in ((3, "start", "09:00"), (4, "stop", "12:30")):
+        self.table.setCellWidget(r, 4, date)
+        for c, key, dflt in ((5, "start", "09:00"), (6, "stop", "12:30")):
             te = QtWidgets.QTimeEdit(QtCore.QTime.fromString(e.get(key, dflt), "HH:mm"))
             te.setDisplayFormat("h:mm AP")
             te.setMinimumWidth(110)
             self.table.setCellWidget(r, c, te)
         rep = QtWidgets.QCheckBox(); rep.setChecked(e.get("report", True))
-        self.table.setCellWidget(r, 5, self._centered(rep))
+        self.table.setCellWidget(r, 7, self._centered(rep))
         trash = QtWidgets.QToolButton(); trash.setText("🗑"); trash.setToolTip("Remove this schedule item")
         trash.setAutoRaise(True); trash.setCursor(QtCore.Qt.PointingHandCursor)
         trash.setStyleSheet("QToolButton { font-size:14pt; padding:2px 6px; }"
                             f"QToolButton:hover {{ background:{T['red']}; border-radius:6px; }}")
         trash.clicked.connect(lambda _=False, w=trash: self.remove_row_of(w))
-        self.table.setCellWidget(r, 6, self._centered(trash))
+        self.table.setCellWidget(r, 8, self._centered(trash))
         self.table.resizeRowsToContents()
         self.table.resizeColumnsToContents()
 
     def remove_row_of(self, w):
         for r in range(self.table.rowCount()):
-            cell = self.table.cellWidget(r, 6)
+            cell = self.table.cellWidget(r, 8)
             if cell is not None and cell.inner is w:
                 self.table.removeRow(r)
                 return
@@ -4662,12 +4706,16 @@ class ScheduleDialog(QtWidgets.QDialog):
     def apply(self):
         out = []
         for r in range(self.table.rowCount()):
-            days = [i for i, b in enumerate(self.table.cellWidget(r, 1).buttons) if b.isChecked()]
+            days = [i for i, b in enumerate(self.table.cellWidget(r, 3).buttons) if b.isChecked()]
+            fold = self.table.cellWidget(r, 2)
             out.append(dict(on=self.table.cellWidget(r, 0).inner.isChecked(), days=days,
-                            date=self.table.cellWidget(r, 2).text().strip(),
-                            start=self.table.cellWidget(r, 3).time().toString("HH:mm"),
-                            stop=self.table.cellWidget(r, 4).time().toString("HH:mm"),
-                            report=self.table.cellWidget(r, 5).inner.isChecked()))
+                            name=self.table.cellWidget(r, 1).text().strip(),
+                            pco_st=fold.currentData(),
+                            pco_st_name=fold.currentText().replace(" · upcoming plan", "") if fold.currentData() else "",
+                            date=self.table.cellWidget(r, 4).text().strip(),
+                            start=self.table.cellWidget(r, 5).time().toString("HH:mm"),
+                            stop=self.table.cellWidget(r, 6).time().toString("HH:mm"),
+                            report=self.table.cellWidget(r, 7).inner.isChecked()))
         self.cfg["schedule"] = out
 
 
@@ -5155,6 +5203,34 @@ class PcoPanel(QtWidgets.QWidget):
                 pick = i
         self.plan.setCurrentIndex(pick)
 
+    def use_upcoming(self, st):
+        """Scheduler: switch to this folder (service type), pick today's plan (or the next upcoming one) and
+        follow it Live. Returns the plan label, or raises with the reason."""
+        if self.client is None:
+            self.connect_pco(quiet=True)
+        if self.client is None:
+            raise RuntimeError("Planning Center isn't connected")
+        i = self.st.findData(st)
+        if i < 0:
+            raise RuntimeError("that Planning Center folder wasn't found")
+        if self.st.currentIndex() != i:
+            self.st.setCurrentIndex(i)            # loads its plans
+        else:
+            self.load_plans()
+        plans = self.client.plans(st)
+        today = datetime.date.today().isoformat()
+        up = [p_ for p_ in plans if (p_[2] or "")[:10] >= today]
+        if not up:
+            raise RuntimeError("no plan for today or later in that folder")
+        j = self.plan.findData(up[0][0])
+        if j < 0:
+            self.plan.addItem(up[0][1], up[0][0]); j = self.plan.count() - 1
+        self.plan.setCurrentIndex(j)
+        if self.follow.isChecked():
+            self.follow.setChecked(False)
+        self.follow.setChecked(True)              # follow Live + sets the plan label used for the folder name
+        return self.plan.currentText()
+
     def toggle_follow(self, on):
         if on and self.client and self.plan.currentData():
             self.follower.follow(self.client, self.st.currentData(), self.plan.currentData())
@@ -5262,6 +5338,9 @@ html,body{margin:0;height:100%;background:#121417;color:#e8e8e8;
 #right{flex:none;text-align:left;min-width:0}
 #val{font-family:Consolas,Menlo,monospace;font-weight:700;font-size:min(55vh,19vw);line-height:1;white-space:nowrap}
 #sub{color:#8a9099;font-size:min(9vh,3vw);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#rec{position:fixed;top:2vh;right:2vw;background:#d42a2a;color:#fff;font:700 min(6vh,3vw) Helvetica,Arial,sans-serif;
+  padding:.15em .6em;border-radius:1em;display:none;animation:blink 2s infinite}
+@keyframes blink{50%{opacity:.45}}
 /* tall and skinny: thumb on top of the number */
 @media (max-aspect-ratio:4/5){
  #wrap{flex-direction:column;gap:2vh}
@@ -5271,6 +5350,7 @@ html,body{margin:0;height:100%;background:#121417;color:#e8e8e8;
  #sub{font-size:min(5vh,5vw)}
 }
 </style></head><body>
+<div id="rec">● REC</div>
 <div id="wrap"><div id="thumb"></div><div id="right"><div id="val">--.-</div><div id="sub">connecting…</div></div></div>
 <script>
 const SVG=__SVG__, NUDGE=__NUDGE__;
@@ -5283,7 +5363,8 @@ async function poll(){
  try{const r=await fetch("/data",{cache:"no-store"});const d=await r.json();
   const v=document.getElementById("val");
   v.textContent=d.value==null?"--.-":d.value.toFixed(1);v.style.color=d.color;
-  document.getElementById("sub").textContent=d.sub;thumb(d.state);}
+  document.getElementById("sub").textContent=d.sub;thumb(d.state);
+  document.getElementById("rec").style.display=d.rec?"block":"none";}
  catch(e){document.getElementById("sub").textContent="no connection to ServiceSPL";
   document.getElementById("val").style.color="#8a9099";thumb("off");}
  setTimeout(poll,200);}
@@ -7036,6 +7117,8 @@ class MainWindow(QtWidgets.QMainWindow):
         exec_in_window(GuideWizard(self, page))
 
     def edit_schedule(self):
+        if self.pco_panel.client is None and self.cfg.get("pco_app_id"):
+            self.pco_panel.connect_pco(quiet=True)     # so the schedule can list your Planning Center folders
         d = ScheduleDialog(self.cfg, self)
         if exec_in_window(d):
             d.apply()
@@ -7060,6 +7143,11 @@ class MainWindow(QtWidgets.QMainWindow):
             name += " - " + re.sub(r'[\\/:*?"<>|]+', "-", self.pco_plan_label)[:60].strip()
         return os.path.join(base, "ServiceSPL", day.strftime("%Y"), name)
 
+    def name_tag(self):
+        """' - Classic Service' from the Date / Service box (safe for file names), or '' when it's empty."""
+        n = re.sub(r'[\\/:*?"<>|]+', "-", (self.cfg.get("venue") or "").strip())[:60].strip(" .-")
+        return f" - {n}" if n else ""
+
     def export_csv(self, path=None):
         if not len(self.session):
             if path is None:
@@ -7068,7 +7156,7 @@ class MainWindow(QtWidgets.QMainWindow):
         os.makedirs(self.out_dir(), exist_ok=True)
         if path is None:
             default = os.path.join(self.out_dir(), datetime.datetime.fromtimestamp(self.session.start)
-                                   .strftime("Session_%Y-%m-%d_%H%M.csv"))
+                                   .strftime("Session_%Y-%m-%d_%H%M") + self.name_tag() + ".csv")
             path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export session CSV", default, "CSV (*.csv)")
             if not path:
                 return
@@ -7117,7 +7205,7 @@ class MainWindow(QtWidgets.QMainWindow):
         interactive = path is None
         if interactive:
             default = os.path.join(self.out_dir(), datetime.datetime.fromtimestamp(self.session.start)
-                                   .strftime("SPL_Report_%Y-%m-%d_%H%M.pdf"))
+                                   .strftime("SPL_Report_%Y-%m-%d_%H%M") + self.name_tag() + ".pdf")
             path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export PDF report", default, "PDF (*.pdf)")
             if not path:
                 return
@@ -7140,8 +7228,9 @@ class MainWindow(QtWidgets.QMainWindow):
         d = self.out_dir()
         try:
             os.makedirs(d, exist_ok=True)
-            self.export_pdf(os.path.join(d, f"SPL_Report_{stamp}.pdf"))
-            self.export_csv(os.path.join(d, f"Session_{stamp}.csv"))
+            tag = self.name_tag()
+            self.export_pdf(os.path.join(d, f"SPL_Report_{stamp}{tag}.pdf"))
+            self.export_csv(os.path.join(d, f"Session_{stamp}{tag}.csv"))
             self.status.showMessage(f"Report and session CSV saved to {d}")
         except Exception as e:
             self.add_event(f"Auto-save failed: {e}")
@@ -7152,7 +7241,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 d = self.out_dir()
                 os.makedirs(d, exist_ok=True)
                 self.session_dir = d
-                path = os.path.join(d, datetime.datetime.now().strftime("SPL_%Y-%m-%d_%H%M%S.csv"))
+                path = os.path.join(d, datetime.datetime.now().strftime("SPL_%Y-%m-%d_%H%M%S") + self.name_tag() + ".csv")
                 self.log_file = open(path, "w", newline="", encoding="utf-8-sig")
                 self.log_writer = csv.writer(self.log_file)
                 self.log_writer.writerow(["Timestamp", "LAeq", "LCeq", "LAFmax", "LCpeak", "LAS",
@@ -7198,6 +7287,14 @@ class MainWindow(QtWidgets.QMainWindow):
             if entry.get("report", True):
                 self.new_session(confirm=False)
             self.sched_key = active
+            if entry.get("pco_st"):         # Planning Center folder: today's / the next plan, followed Live
+                try:
+                    label = self.pco_panel.use_upcoming(entry["pco_st"])
+                    self.add_event(f"Planning Center plan: {label}")
+                except Exception as ex:
+                    self.add_event(f"Planning Center plan not picked: {pco_error_text(ex)}", "alarm")
+            if entry.get("name"):          # name the session: "11.29.2026 Classic Service"
+                self.session_panel.venue.setText(f"{now:%m.%d.%Y} {entry['name']}")
             self.add_event(f"Scheduled logging started ({ampm(entry['start'])} – {ampm(entry['stop'])})")
             self.log_btn.click()
         elif self.sched_key and active != self.sched_key:
@@ -7503,14 +7600,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.easter_eggs(main, now)
         w, t = self.cfg["main_weight"], self.cfg["main_time"]
         sub = (f"L{w}{t}  ·  1 min {fmt(self.last_1m).strip()}  ·  red at {self.cfg['alarm']:.0f}"
-               + ("  ·  ● REC" if self.log_writer else ""))
+               )
         self.update_target_note()
         tg = self.active_target()
         if self.mini is not None and self.mini.isVisible():
             self.mini.update_view(main, col, self.thumb.state, sub)
+            self.mini.set_rec(bool(self.log_writer))
         if self.web:
             self.web.state = {"value": round(main, 1) if np.isfinite(main) else None,
-                              "color": col, "state": self.thumb.state,
+                              "color": col, "state": self.thumb.state, "rec": bool(self.log_writer),
                               "sub": sub + (f"  ·  {self.target_note()[1]}" if tg else "")}
         if self.menubar_meter:
             self.menubar_meter.set(main, col)
@@ -7518,6 +7616,7 @@ class MainWindow(QtWidgets.QMainWindow):
         lvl = fmt(main).strip()
         state = "bad" if now < self.bad_until else ("warn" if col == T["yellow"] else "good")
         self.card = {"level": lvl, "color": col if col != T["fg"] else "#e8e8e8", "state": self.thumb.state,
+                     "rec": bool(self.log_writer),
                      "sub": f"L{w}{t}  ·  LAeq 1 min {fmt(self.last_1m).strip()}"
                             + (f"  ·  {self.current_item}" if self.current_item else "")}
         if self.cfg["companion_on"] or self.web:
