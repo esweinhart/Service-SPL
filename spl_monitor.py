@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -4582,7 +4582,7 @@ class ScheduleDialog(QtWidgets.QDialog):
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Logging schedule")
-        self.setMinimumWidth(820)
+        self.setMinimumWidth(980)
         self.setMinimumHeight(320)
         self.cfg = cfg
         v = QtWidgets.QVBoxLayout(self)
@@ -4590,12 +4590,12 @@ class ScheduleDialog(QtWidgets.QDialog):
                                  "automatically if it isn't running. Leave Date empty to repeat every week.")
         intro.setWordWrap(True)
         v.addWidget(intro)
-        self.table = QtWidgets.QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(["On", "Days", "Date (one-off)", "Start", "Stop",
+        self.table = QtWidgets.QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(["On", "Service name", "Days", "Date (one-off)", "Start", "Stop",
                                               "New session + report", ""])
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
-        hh.setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
+        hh.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
         v.addWidget(self.table, 1)
@@ -4622,6 +4622,11 @@ class ScheduleDialog(QtWidgets.QDialog):
         self.table.insertRow(r)
         on = QtWidgets.QCheckBox(); on.setChecked(e.get("on", True))
         self.table.setCellWidget(r, 0, self._centered(on))
+        name = QtWidgets.QLineEdit(e.get("name", "")); name.setPlaceholderText("e.g. Classic Service")
+        name.setMinimumWidth(140)
+        name.setToolTip("Names the session: the Date / Service box becomes \"11.29.2026 Classic Service\" and the "
+                        "log CSV, PDF report and session CSV file names end with it")
+        self.table.setCellWidget(r, 1, name)
         days = QtWidgets.QWidget(); h = QtWidgets.QHBoxLayout(days); h.setContentsMargins(4, 2, 4, 2); h.setSpacing(3)
         sel = e.get("days", [6])
         days.buttons = []
@@ -4633,28 +4638,28 @@ class ScheduleDialog(QtWidgets.QDialog):
                               f"QToolButton:checked {{ background:{T['accent']}; border-color:{T['accent']}; "
                               "color:#ffffff; }")
             h.addWidget(btn); days.buttons.append(btn)
-        self.table.setCellWidget(r, 1, days)
+        self.table.setCellWidget(r, 2, days)
         date = QtWidgets.QLineEdit(e.get("date", "")); date.setPlaceholderText("YYYY-MM-DD")
-        self.table.setCellWidget(r, 2, date)
-        for c, key, dflt in ((3, "start", "09:00"), (4, "stop", "12:30")):
+        self.table.setCellWidget(r, 3, date)
+        for c, key, dflt in ((4, "start", "09:00"), (5, "stop", "12:30")):
             te = QtWidgets.QTimeEdit(QtCore.QTime.fromString(e.get(key, dflt), "HH:mm"))
             te.setDisplayFormat("h:mm AP")
             te.setMinimumWidth(110)
             self.table.setCellWidget(r, c, te)
         rep = QtWidgets.QCheckBox(); rep.setChecked(e.get("report", True))
-        self.table.setCellWidget(r, 5, self._centered(rep))
+        self.table.setCellWidget(r, 6, self._centered(rep))
         trash = QtWidgets.QToolButton(); trash.setText("🗑"); trash.setToolTip("Remove this schedule item")
         trash.setAutoRaise(True); trash.setCursor(QtCore.Qt.PointingHandCursor)
         trash.setStyleSheet("QToolButton { font-size:14pt; padding:2px 6px; }"
                             f"QToolButton:hover {{ background:{T['red']}; border-radius:6px; }}")
         trash.clicked.connect(lambda _=False, w=trash: self.remove_row_of(w))
-        self.table.setCellWidget(r, 6, self._centered(trash))
+        self.table.setCellWidget(r, 7, self._centered(trash))
         self.table.resizeRowsToContents()
         self.table.resizeColumnsToContents()
 
     def remove_row_of(self, w):
         for r in range(self.table.rowCount()):
-            cell = self.table.cellWidget(r, 6)
+            cell = self.table.cellWidget(r, 7)
             if cell is not None and cell.inner is w:
                 self.table.removeRow(r)
                 return
@@ -4662,12 +4667,13 @@ class ScheduleDialog(QtWidgets.QDialog):
     def apply(self):
         out = []
         for r in range(self.table.rowCount()):
-            days = [i for i, b in enumerate(self.table.cellWidget(r, 1).buttons) if b.isChecked()]
+            days = [i for i, b in enumerate(self.table.cellWidget(r, 2).buttons) if b.isChecked()]
             out.append(dict(on=self.table.cellWidget(r, 0).inner.isChecked(), days=days,
-                            date=self.table.cellWidget(r, 2).text().strip(),
-                            start=self.table.cellWidget(r, 3).time().toString("HH:mm"),
-                            stop=self.table.cellWidget(r, 4).time().toString("HH:mm"),
-                            report=self.table.cellWidget(r, 5).inner.isChecked()))
+                            name=self.table.cellWidget(r, 1).text().strip(),
+                            date=self.table.cellWidget(r, 3).text().strip(),
+                            start=self.table.cellWidget(r, 4).time().toString("HH:mm"),
+                            stop=self.table.cellWidget(r, 5).time().toString("HH:mm"),
+                            report=self.table.cellWidget(r, 6).inner.isChecked()))
         self.cfg["schedule"] = out
 
 
@@ -7060,6 +7066,11 @@ class MainWindow(QtWidgets.QMainWindow):
             name += " - " + re.sub(r'[\\/:*?"<>|]+', "-", self.pco_plan_label)[:60].strip()
         return os.path.join(base, "ServiceSPL", day.strftime("%Y"), name)
 
+    def name_tag(self):
+        """' - Classic Service' from the Date / Service box (safe for file names), or '' when it's empty."""
+        n = re.sub(r'[\\/:*?"<>|]+', "-", (self.cfg.get("venue") or "").strip())[:60].strip(" .-")
+        return f" - {n}" if n else ""
+
     def export_csv(self, path=None):
         if not len(self.session):
             if path is None:
@@ -7068,7 +7079,7 @@ class MainWindow(QtWidgets.QMainWindow):
         os.makedirs(self.out_dir(), exist_ok=True)
         if path is None:
             default = os.path.join(self.out_dir(), datetime.datetime.fromtimestamp(self.session.start)
-                                   .strftime("Session_%Y-%m-%d_%H%M.csv"))
+                                   .strftime("Session_%Y-%m-%d_%H%M") + self.name_tag() + ".csv")
             path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export session CSV", default, "CSV (*.csv)")
             if not path:
                 return
@@ -7117,7 +7128,7 @@ class MainWindow(QtWidgets.QMainWindow):
         interactive = path is None
         if interactive:
             default = os.path.join(self.out_dir(), datetime.datetime.fromtimestamp(self.session.start)
-                                   .strftime("SPL_Report_%Y-%m-%d_%H%M.pdf"))
+                                   .strftime("SPL_Report_%Y-%m-%d_%H%M") + self.name_tag() + ".pdf")
             path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export PDF report", default, "PDF (*.pdf)")
             if not path:
                 return
@@ -7140,8 +7151,9 @@ class MainWindow(QtWidgets.QMainWindow):
         d = self.out_dir()
         try:
             os.makedirs(d, exist_ok=True)
-            self.export_pdf(os.path.join(d, f"SPL_Report_{stamp}.pdf"))
-            self.export_csv(os.path.join(d, f"Session_{stamp}.csv"))
+            tag = self.name_tag()
+            self.export_pdf(os.path.join(d, f"SPL_Report_{stamp}{tag}.pdf"))
+            self.export_csv(os.path.join(d, f"Session_{stamp}{tag}.csv"))
             self.status.showMessage(f"Report and session CSV saved to {d}")
         except Exception as e:
             self.add_event(f"Auto-save failed: {e}")
@@ -7152,7 +7164,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 d = self.out_dir()
                 os.makedirs(d, exist_ok=True)
                 self.session_dir = d
-                path = os.path.join(d, datetime.datetime.now().strftime("SPL_%Y-%m-%d_%H%M%S.csv"))
+                path = os.path.join(d, datetime.datetime.now().strftime("SPL_%Y-%m-%d_%H%M%S") + self.name_tag() + ".csv")
                 self.log_file = open(path, "w", newline="", encoding="utf-8-sig")
                 self.log_writer = csv.writer(self.log_file)
                 self.log_writer.writerow(["Timestamp", "LAeq", "LCeq", "LAFmax", "LCpeak", "LAS",
@@ -7198,6 +7210,8 @@ class MainWindow(QtWidgets.QMainWindow):
             if entry.get("report", True):
                 self.new_session(confirm=False)
             self.sched_key = active
+            if entry.get("name"):          # name the session: "11.29.2026 Classic Service"
+                self.session_panel.venue.setText(f"{now:%m.%d.%Y} {entry['name']}")
             self.add_event(f"Scheduled logging started ({ampm(entry['start'])} – {ampm(entry['stop'])})")
             self.log_btn.click()
         elif self.sched_key and active != self.sched_key:
