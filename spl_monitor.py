@@ -2519,7 +2519,7 @@ def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8, highlight
     lo = 10 * math.floor((min(fin.min() if len(fin) else 40, warn, tlo) - 5) / 10)
     hi = 10 * math.ceil((max(fin.max() if len(fin) else 100, alarm) + 3) / 10)
     span = max(t1 - t0, 1)
-    fm = QtGui.QFontMetricsF(p.font())
+    fm = QtGui.QFontMetricsF(p.font(), p.device())
     lm = fm.horizontalAdvance("120 ") + 4
     g = r.adjusted(lm, 4, -4, -fm.height() - 4)
     x = lambda v: g.left() + (v - t0) / span * g.width()
@@ -2639,7 +2639,7 @@ def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8, highlight
             p.setPen(QtGui.QPen(QtGui.QColor(T["yellow"]), 1.5))
             p.drawLine(QtCore.QPointF(mx, top), QtCore.QPointF(mx, g.bottom()))
             lab = "◆ " + txt[:24]
-            fy = top + 1 + (row % 4) * (fm.height() + 2)
+            fy = top + fm.height() + 3 + (row % 4) * (fm.height() + 2)     # first row sits under the legend
             flag = QtCore.QRectF(mx, fy, fm.horizontalAdvance(lab) + 8, fm.height() + 1)
             if flag.right() > g.right():                   # near the right edge: flag points left
                 flag.moveRight(mx)
@@ -5606,7 +5606,7 @@ def write_pdf_report(path, sess, cfg, profile_name, prof, plan_label=""):
             nonlocal y
             f = QtGui.QFont("Helvetica", size); f.setBold(bold)
             p.setFont(f); p.setPen(QtGui.QColor(color))
-            fm = QtGui.QFontMetricsF(f)
+            fm = QtGui.QFontMetricsF(f, w)       # the PDF's own resolution, not the screen's (lines overlapped)
             p.drawText(QtCore.QRectF(x, y, width or W - x, fm.height() * 1.2), align | QtCore.Qt.AlignVCenter, s)
             return fm.height() * 1.25
 
@@ -5675,7 +5675,9 @@ def write_pdf_report(path, sess, cfg, profile_name, prof, plan_label=""):
                     p.drawText(QtCore.QRectF(x0, y, W * 0.4, 24), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, v)
                 y += 24
             y += 10
-        rows = [(mt, "◆ " + txt) for mt, txt in sess.markers] + [(et, "· " + txt) for et, txt in sess.events]
+        kinds = sess.event_kinds + ["event"] * (len(sess.events) - len(sess.event_kinds))
+        rows = [(mt, "◆ " + txt) for mt, txt in sess.markers] + [
+            (et, ("⚠ " if k == "alarm" else "· ") + txt) for (et, txt), k in zip(sess.events, kinds)]
         rows.sort()
         y += text("Markers and events", 12, True)
         if not rows:
