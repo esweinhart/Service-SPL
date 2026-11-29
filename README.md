@@ -267,6 +267,8 @@ No Planning Center? **Start item manually…** does the same with names you type
 - **Schedule…** (Session panel or Tools menu): add windows with days of the week (or a one-off date), start and stop
   time. Inside a window the meter starts if needed, a new session begins and logging runs; at the end logging stops
   (and the report is saved, see below). If you stop logging by hand during a window, it stays stopped until the next one.
+  Give a window a **Service name** (e.g. "Classic Service") and the Date / Service box becomes "11.29.2026 Classic
+  Service" when it starts. Whatever is in that box is added to the end of the log CSV, PDF report and session CSV file names.
 - **Auto-save folder** (Settings → Logging & reports): press **Find OneDrive** (or Browse). Logs, the PDF report and the
   session CSV then go to
 
