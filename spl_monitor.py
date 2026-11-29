@@ -7067,8 +7067,9 @@ class MainWindow(QtWidgets.QMainWindow):
         notes = collections.defaultdict(list)
         for t, txt in s.markers:
             notes[int(t)].append("◆ " + txt)
-        for t, txt in s.events:
-            notes[int(t)].append(txt)
+        kinds = s.event_kinds + ["event"] * (len(s.events) - len(s.event_kinds))
+        for (t, txt), k in zip(s.events, kinds):
+            notes[int(t)].append(("⚠ " if k == "alarm" else "") + txt)
         keys = sorted(notes)
         it_t = [t for t, _ in s.items]
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
