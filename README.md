@@ -217,6 +217,12 @@ running across Stop/Start. Guidance only; use a certified dosimeter for complian
 ServiceSPL follows **Services Live**: when whoever runs Live advances to the next item, a new item starts, the log rows
 get stamped with it, and the levels are kept per item. Setup takes about 3 minutes, once.
 
+**Level summary on the plan**: tick *Post a level summary to the plan when logging stops* (or press **Post summary
+now**) and ServiceSPL adds a plan note with LAeq, max, % in each target range, alarms and markers. It goes in a note
+category called Sound / Audio / Production if you have one, otherwise the first category. Planning Center doesn't let
+apps attach files to plans, so the PDF itself stays in your log / auto-save folder. The token's account needs
+**Editor** rights on the service type.
+
 **1. Make a Personal Access Token (in your browser)**
 1. Sign in to Planning Center with an account that can **see the plans** you want to follow (Services *Viewer* or higher
    on that service type). The token gets the same access as that account.

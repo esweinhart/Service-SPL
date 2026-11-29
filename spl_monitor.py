@@ -59,7 +59,7 @@ DEFAULTS = dict(
     ndi_name="ServiceSPL", ndi_size="1280x720", ndi_transparent=False, ndi_lib="",
     autosave_dir="", autosave_reports=True, schedule=[],
     pink_source="app", pink_target=85.0,
-    pco_app_id="", pco_target=95.0, pco_service_type=None,
+    pco_app_id="", pco_target=95.0, pco_service_type=None, pco_note=False,
     win_geom=None, dock_state=None, bar_order={}, popups={}, vu_skin=False, compact="auto",
     # level targets (shown as a band + "in range" note on the meter, mini meter and session graph)
     targets=[dict(name="Worship", lo=80.0, hi=90.0), dict(name="Speaking", lo=65.0, hi=70.0)],
@@ -4267,6 +4267,28 @@ class PcoClient:
         with urllib.request.urlopen(req, timeout=10, context=self.ctx) as r:
             return json.load(r)
 
+    def post(self, path, body):
+        req = urllib.request.Request(self.BASE + path, data=json.dumps(body).encode(), method="POST",
+                                     headers={"Authorization": self.auth, "Accept": "application/json",
+                                              "Content-Type": "application/json",
+                                              "User-Agent": f"ServiceSPL/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=15, context=self.ctx) as r:
+            return json.load(r)
+
+    def add_plan_note(self, st, plan, content):
+        """Post a note on the plan (Planning Center doesn't let apps attach files to plans, but notes are fine).
+        Uses a note category called Sound / Audio / Production if there is one, else the first category."""
+        cats = self.get(f"/service_types/{st}/plan_note_categories", per_page=100).get("data", [])
+        if not cats:
+            raise RuntimeError("this service type has no plan note categories (add one in Planning Center)")
+        pick = next((c for w in ("sound", "audio", "production", "tech") for c in cats
+                     if w in (c["attributes"].get("name") or "").lower()), cats[0])
+        body = {"data": {"type": "PlanNote", "attributes": {"content": content},
+                         "relationships": {"plan_note_category": {"data": {"type": "PlanNoteCategory",
+                                                                           "id": pick["id"]}}}}}
+        self.post(f"/service_types/{st}/plans/{plan}/notes", body)
+        return pick["attributes"].get("name") or "notes"
+
     def service_types(self):
         d = self.get("/service_types", per_page=100)
         return [(x["id"], x["attributes"].get("name") or x["id"]) for x in d.get("data", [])]
@@ -4302,6 +4324,34 @@ class PcoClient:
             except Exception:
                 title = "Live item"
         return item_ref["id"], title
+
+
+def session_summary_text(sess, cfg):
+    """A few lines for a Planning Center plan note: overall levels, targets, alarms, markers."""
+    s = sess.summary()
+    if not s:
+        return ""
+    t = sess.col("time")
+    lines = [f"🔊 {APP_NAME} sound levels · {datetime.datetime.fromtimestamp(t[0]):%H:%M}–"
+             f"{datetime.datetime.fromtimestamp(t[-1]):%H:%M} ({hms(s['dur'])})",
+             f"LAeq {fmt(s['LAeq']).strip()} · LCeq {fmt(s['LCeq']).strip()} · LAFmax {fmt(s['LAFmax']).strip()} · "
+             f"LCpeak {fmt(s['LCpeak']).strip()} · max LAeq 1 min {fmt(s['maxLAeq1m']).strip()}"]
+    for ts in sess.target_stats():
+        if ts["secs"]:
+            n = ts["secs"]
+            lines.append(f"🎯 {target_label(ts['target'])}: {100 * ts['inr'] / n:.0f}% in range, "
+                         f"{100 * ts['over'] / n:.0f}% over, {100 * ts['under'] / n:.0f}% under")
+    kinds = sess.event_kinds + ["event"] * (len(sess.events) - len(sess.event_kinds))
+    alarms = [txt for (_, txt), k in zip(sess.events, kinds) if k == "alarm"]
+    if alarms:
+        lines.append(f"⚠ {len(alarms)} alarm{'s' if len(alarms) != 1 else ''}: " + "; ".join(alarms[:3])
+                     + (" …" if len(alarms) > 3 else ""))
+    if sess.markers:
+        lines.append("◆ " + ", ".join(f"{datetime.datetime.fromtimestamp(mt):%H:%M} {txt}"
+                                     for mt, txt in sess.markers[:8]) + (" …" if len(sess.markers) > 8 else ""))
+    lines.append(f"Dose OSHA HC {s['doseOSHA']:.0f}% · NIOSH {s['doseNIOSH']:.0f}%. Full PDF report in the "
+                 f"{APP_NAME} log / auto-save folder.")
+    return "\n".join(lines)
 
 
 class PcoFollower:
@@ -5015,6 +5065,17 @@ class PcoPanel(QtWidgets.QWidget):
         self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
         v.addWidget(self.table, 1)
+        self.note_cb = QtWidgets.QCheckBox("Post a level summary to the plan when logging stops")
+        self.note_cb.setChecked(c.get("pco_note", False))
+        self.note_cb.setToolTip("Adds a plan note (LAeq, max, % in target range, alarms, markers) to the plan picked "
+                                "above. Planning Center doesn't let apps attach the PDF itself. Your token's account "
+                                "needs Editor rights on the service type.")
+        self.note_cb.toggled.connect(lambda on: (c.__setitem__("pco_note", on), main.save_cfg()))
+        self.note_btn = QtWidgets.QPushButton("Post summary now")
+        self.note_btn.setToolTip("Post the current session's level summary to the plan picked above")
+        self.note_btn.clicked.connect(lambda: self.post_summary())
+        self._note_result = None
+        v.addWidget(flow_row(self.note_cb, self.note_btn))
         self.manual = QtWidgets.QPushButton("Start item manually…")
         self.manual.setToolTip("No Planning Center? Name the current segment yourself")
         self.manual.clicked.connect(self.manual_item)
@@ -5100,7 +5161,40 @@ class PcoPanel(QtWidgets.QWidget):
         if ok and txt.strip():
             self.main.set_item(txt.strip())
 
+    def post_summary(self, auto=False):
+        """Send the session summary to the selected plan as a plan note (in the background)."""
+        st, plan = self.st.currentData(), self.plan.currentData()
+        text = session_summary_text(self.main.session, self.main.cfg)
+        why = ("connect Planning Center first" if self.client is None else
+               "pick a service type and plan first" if not (st and plan) else
+               "nothing recorded yet" if not text else "")
+        if why:
+            msg = f"Planning Center note not posted: {why}"
+            self.main.add_event(msg) if auto else self.status.setText(msg)
+            return
+        self.note_btn.setEnabled(False)
+        self.status.setText("Posting the level summary to the plan…")
+        client = self.client
+
+        def work():
+            try:
+                cat = client.add_plan_note(st, plan, text)
+                self._note_result = (True, f"Level summary posted to the plan ({cat})")
+            except urllib.error.HTTPError as e:
+                self._note_result = (False, "Planning Center refused the note (HTTP %d%s)" % (
+                    e.code, ": your token's account needs Editor rights on this service type"
+                    if e.code in (401, 403) else ""))
+            except Exception as e:
+                self._note_result = (False, f"Planning Center note failed: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
     def tick(self):
+        if self._note_result is not None:
+            ok, msg = self._note_result
+            self._note_result = None
+            self.note_btn.setEnabled(True)
+            self.status.setText(msg)
+            self.main.add_event(msg, "event" if ok else "alarm")
         f = self.follower
         if f.on:
             iid, title = f.current
@@ -7066,6 +7160,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.sched_key = None
             if was and self.cfg["autosave_dir"] and self.cfg["autosave_reports"]:
                 self.autosave()
+            if was and self.cfg.get("pco_note"):
+                self.pco_panel.post_summary(auto=True)
 
     def check_schedule(self):
         now = datetime.datetime.now()
