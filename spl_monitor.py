@@ -3148,7 +3148,8 @@ class SessionPanel(QtWidgets.QWidget):
         self.live.clicked.connect(lambda: self.graph.reset_view())
         v.addWidget(flow_row(self.info, self.view, zin, zout, self.live, mk, new, ecsv, epdf, sch))
         meta = QtWidgets.QHBoxLayout()
-        self.venue = QtWidgets.QLineEdit(c["venue"]); self.venue.setPlaceholderText("Venue / show / room")
+        self.venue = QtWidgets.QLineEdit(c["venue"]); self.venue.setPlaceholderText("Date / Service")
+        self.venue.setToolTip("Name for this session: goes on the PDF report")
         self.oper = QtWidgets.QLineEdit(c["operator"]); self.oper.setPlaceholderText("Operator")
         self.venue.textChanged.connect(lambda s: c.__setitem__("venue", s))
         self.oper.textChanged.connect(lambda s: c.__setitem__("operator", s))
@@ -6998,6 +6999,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if r != QtWidgets.QMessageBox.Yes:
                 return
         self.session = Session()
+        self.session_dir = None
         self.session.targets.append((time.time(), self.active_target()))
         self.session.cal_info = self.active_profile().get("cal_info", "")
         self.session_panel.events.clear()
@@ -7038,6 +7040,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def out_dir(self):
         """Where logs and reports go: the dated auto-save (OneDrive) folder, or the plain log folder."""
+        if getattr(self, "session_dir", None):        # once a log has started, everything for the session goes
+            return self.session_dir                   # in that same folder (even if a plan is picked later)
         base = self.cfg["autosave_dir"]
         if not base:
             return self.cfg["log_dir"]
@@ -7137,6 +7141,7 @@ class MainWindow(QtWidgets.QMainWindow):
             try:
                 d = self.out_dir()
                 os.makedirs(d, exist_ok=True)
+                self.session_dir = d
                 path = os.path.join(d, datetime.datetime.now().strftime("SPL_%Y-%m-%d_%H%M%S.csv"))
                 self.log_file = open(path, "w", newline="", encoding="utf-8-sig")
                 self.log_writer = csv.writer(self.log_file)

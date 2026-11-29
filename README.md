@@ -211,7 +211,7 @@ running across Stop/Start. Guidance only; use a certified dosimeter for complian
   re-arms 1 dB below. Metrics: LAS, LAeq 1 min, LAeq long, LCeq long, LCpeak, LAFmax, OSHA HC dose %, NIOSH dose %.
   Defaults: LAeq 15 min ≥ 100, LCpeak ≥ 135.
 - **Export CSV…** (one row per second for the whole session), **PDF report…**, **New session**, **Schedule…**.
-- Venue and Operator fields go on the report.
+- The **Date / Service** and Operator fields go on the report. Once logging starts, the log CSV, the PDF report and the session CSV for that session all go in the same folder.
 
 ### Service · Planning Center Live
 ServiceSPL follows **Services Live**: when whoever runs Live advances to the next item, a new item starts, the log rows
