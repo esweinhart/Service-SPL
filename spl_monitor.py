@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.2.5"
+APP_VERSION = "2.3.0"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -61,7 +61,23 @@ DEFAULTS = dict(
     pink_source="app", pink_target=85.0,
     pco_app_id="", pco_target=95.0, pco_service_type=None,
     win_geom=None, dock_state=None, bar_order={}, popups={}, vu_skin=False, compact="auto",
+    # level targets (shown as a band + "in range" note on the meter, mini meter and session graph)
+    targets=[dict(name="Worship", lo=80.0, hi=90.0), dict(name="Speaking", lo=65.0, hi=70.0)],
+    target="Worship", target_src="leq1m",
 )
+
+TARGET_SRCS = {"leq1m": "LAeq 1 min (steady, recommended)", "live": "Live meter (moves with every hit)"}
+
+
+def target_state(v, tg):
+    """'under' / 'in' / 'over' for a level against a target dict (None when there's no reading or target)."""
+    if tg is None or v is None or not np.isfinite(v):
+        return None
+    return "under" if v < tg["lo"] else "over" if v > tg["hi"] else "in"
+
+
+def target_label(tg):
+    return f"{tg['name']} {tg['lo']:g}–{tg['hi']:g} dB" if tg else "No target"
 
 # ---------------------------------------------------------------- DSP ----
 
@@ -1800,6 +1816,22 @@ class Tile(QtWidgets.QFrame):
             self._update_info(title)
 
 
+def paint_target_band(p, rect, tg, label=True):
+    """Soft green stripe + dashed edges for a level target (rect = the band's area in widget coordinates)."""
+    c = QtGui.QColor(T["green"]); c.setAlpha(40)
+    p.fillRect(rect, c)
+    c.setAlpha(170)
+    p.setPen(QtGui.QPen(c, 1, QtCore.Qt.DashLine))
+    if rect.height() > rect.width():           # vertical band (level bar): edges are left / right
+        p.drawLine(rect.topLeft(), rect.bottomLeft()); p.drawLine(rect.topRight(), rect.bottomRight())
+    else:
+        p.drawLine(rect.topLeft(), rect.topRight()); p.drawLine(rect.bottomLeft(), rect.bottomRight())
+    if label and rect.width() > 60:
+        p.setPen(c)
+        p.drawText(rect.adjusted(6, 0, -4, 0), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,   # left: "now" is right
+                   f"🎯 {tg['name']} {tg['lo']:g}–{tg['hi']:g}")
+
+
 class LevelBar(QtWidgets.QWidget):
     """Horizontal bar meter with 2-second peak hold."""
     def __init__(self, lo=30, hi=130):
@@ -1808,6 +1840,7 @@ class LevelBar(QtWidgets.QWidget):
         self.level = self.peak = lo
         self.peak_t = 0
         self.warn, self.alarm = 95, 100
+        self.target = None
         self.setMinimumHeight(40)
 
     def setLevel(self, v):
@@ -1830,6 +1863,10 @@ class LevelBar(QtWidgets.QWidget):
                          (max(fa - 1e-3, fw), T["yellow"]), (fa, T["red"]), (1, T["red"])):
             g.setColorAt(pos, QtGui.QColor(col))
         p.fillRect(QtCore.QRectF(r.left(), r.top(), x(self.level) - r.left(), r.height()), g)
+        if self.target:
+            tr = QtCore.QRectF(QtCore.QPointF(x(self.target["lo"]), r.top()),
+                               QtCore.QPointF(x(self.target["hi"]), r.bottom()))
+            paint_target_band(p, tr, self.target, label=False)
         p.setPen(QtGui.QPen(QtGui.QColor(T["fg"]), 2))
         p.drawLine(QtCore.QPointF(x(self.peak), r.top()), QtCore.QPointF(x(self.peak), r.bottom()))
         p.setPen(QtGui.QColor(T["dim"]))
@@ -1848,6 +1885,7 @@ class HistoryStrip(QtWidgets.QWidget):
         self.pts = collections.deque()
         self.warn, self.alarm = 95, 100
         self.lo, self.hi = 40, 120
+        self.target = None
         self.leq_pts = collections.deque()
         self._last = 0
         self.setMinimumHeight(50)
@@ -1875,8 +1913,8 @@ class HistoryStrip(QtWidgets.QWidget):
         r = QtCore.QRectF(self.rect().adjusted(34, 6, -8, -16))
         p.fillRect(r, QtGui.QColor(T["track"]))
         vals = [v for _, v in self.pts if np.isfinite(v)]
-        if vals:   # auto-range in 10 dB steps, always showing the red line
-            lo = min(min(vals), self.warn) - 5
+        if vals:   # auto-range in 10 dB steps, always showing the red line (and the target band)
+            lo = min(min(vals), self.warn, self.target["lo"] if self.target else 999) - 5
             hi = max(max(vals), self.alarm) + 3
             self.lo, self.hi = 10 * math.floor(lo / 10), 10 * math.ceil(hi / 10)
         span = max(self.hi - self.lo, 10)
@@ -1893,6 +1931,9 @@ class HistoryStrip(QtWidgets.QWidget):
             xx = r.right() - m / self.secs * r.width()
             p.drawText(QtCore.QRectF(xx - 25, r.bottom() + 1, 50, 14), QtCore.Qt.AlignCenter,
                        "now" if m == 0 else f"-{m // 60}m")
+        if self.target:
+            paint_target_band(p, QtCore.QRectF(QtCore.QPointF(r.left(), y(self.target["hi"])),
+                                               QtCore.QPointF(r.right(), y(self.target["lo"]))), self.target)
         if len(self.pts) > 1:
             path = QtGui.QPainterPath()
             path.moveTo(x(self.pts[0][0]), r.bottom())
@@ -2391,7 +2432,9 @@ class Session:
         self.laf = array.array("f")
         self.markers = []     # (time, text)
         self.events = []      # (time, text)
+        self.event_kinds = [] # "event" / "alarm", same order as events
         self.items = []       # (start time, title): Planning Center / manual service items
+        self.targets = []     # (time, target dict or None): which level target was active from when
         self.cal_info = ""
 
     def __len__(self):
@@ -2421,9 +2464,39 @@ class Session:
                     doseOSHA=self.col("doseOSHA")[-1], doseNIOSH=self.col("doseNIOSH")[-1],
                     dosePEL=self.col("dosePEL")[-1])
 
+    def target_spans(self, t_end=None):
+        """[(t0, t1, target)] for every stretch of the session that had a target set."""
+        if t_end is None:
+            t = self.col("time")
+            t_end = t[-1] + 1 if len(t) else time.time()
+        out = []
+        for i, (t0, tg) in enumerate(self.targets):
+            t1 = self.targets[i + 1][0] if i + 1 < len(self.targets) else t_end
+            if tg and t1 > t0:
+                out.append((t0, t1, tg))
+        return out
 
-def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8):
-    """Draw the session time history into rect r (used on screen and in the PDF)."""
+    def target_stats(self):
+        """Per target: seconds with a reading and % of them under / in / over (judged on LAeq 1 min)."""
+        t, l1 = self.col("time"), self.col("LAeq1m")
+        res = {}
+        for t0, t1, tg in self.target_spans():
+            sel = (t >= t0) & (t < t1) & np.isfinite(l1)
+            v = l1[sel]
+            key = target_label(tg)
+            r = res.setdefault(key, dict(target=tg, secs=0, under=0, inr=0, over=0))
+            r["secs"] += len(v)
+            r["under"] += int(np.sum(v < tg["lo"]))
+            r["over"] += int(np.sum(v > tg["hi"]))
+            r["inr"] += int(np.sum((v >= tg["lo"]) & (v <= tg["hi"])))
+        return list(res.values())
+
+
+def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8, highlight=None):
+    """Draw the session time history into rect r (used on screen and in the PDF): level, 1-min Leq, the target
+    band, service items along the top, markers (labelled), alarms and other events.
+    Returns [(x, y, tooltip)] hit spots for hover tips."""
+    hits = []
     r = QtCore.QRectF(r)
     p.save()
     p.setRenderHint(QtGui.QPainter.Antialiasing)
@@ -2434,13 +2507,15 @@ def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8):
         p.setPen(QtGui.QColor(T["dim"]))
         p.drawText(r, QtCore.Qt.AlignCenter, "Session history appears here once the meter is running")
         p.restore()
-        return
+        return hits
     t1 = t[-1]
     t0 = t[0] if not window else max(t[0], t1 - window)
     sel = t >= t0
     tt, la, l1 = t[sel], sess.col("LAeq1s")[sel], sess.col("LAeq1m")[sel]
     fin = la[np.isfinite(la)]
-    lo = 10 * math.floor((min(fin.min() if len(fin) else 40, warn) - 5) / 10)
+    spans = [(max(a, t0), min(b, t1 + 1), tg) for a, b, tg in sess.target_spans(t1 + 1) if b > t0 and a <= t1]
+    tlo = min([tg["lo"] for _, _, tg in spans] or [warn])
+    lo = 10 * math.floor((min(fin.min() if len(fin) else 40, warn, tlo) - 5) / 10)
     hi = 10 * math.ceil((max(fin.max() if len(fin) else 100, alarm) + 3) / 10)
     span = max(t1 - t0, 1)
     fm = QtGui.QFontMetricsF(p.font())
@@ -2460,6 +2535,12 @@ def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8):
         p.drawText(QtCore.QRectF(x(tk) - 40, g.bottom() + 2, 80, fm.height()), QtCore.Qt.AlignCenter,
                    datetime.datetime.fromtimestamp(tk).strftime("%H:%M"))
         tk += step
+    # target band(s): a soft green stripe between the target's low and high, for as long as it was selected
+    bands = [(QtCore.QRectF(QtCore.QPointF(x(a), y(tg["hi"])), QtCore.QPointF(x(b), y(tg["lo"]))), tg)
+             for a, b, tg in spans]
+    for band, _ in bands:
+        c = QtGui.QColor(T["green"]); c.setAlpha(38)
+        p.fillRect(band, c)
     # bin to pixels (energy mean) for the area, keep 1-min line as is
     npx = max(int(g.width()), 2)
     bins = np.clip(((tt - t0) / span * (npx - 1)).astype(int), 0, npx - 1)
@@ -2485,38 +2566,122 @@ def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8):
     if len(pts) > 1:
         p.setPen(QtGui.QPen(QtGui.QColor(T["fg"]), 1.5))
         p.drawPolyline(QtGui.QPolygonF(pts))
+    for band, tg in bands:          # target edges + name go on top of the level so they stay readable
+        c = QtGui.QColor(T["green"]); c.setAlpha(200)
+        p.setPen(QtGui.QPen(c, 1, QtCore.Qt.DashLine))
+        p.drawLine(band.topLeft(), band.topRight()); p.drawLine(band.bottomLeft(), band.bottomRight())
+        lab = f"🎯 {target_label(tg)}"
+        if band.width() > fm.horizontalAdvance(lab) + 12:
+            lr_ = QtCore.QRectF(band.right() - fm.horizontalAdvance(lab) - 10, band.top() - fm.height() - 1,
+                                fm.horizontalAdvance(lab) + 8, fm.height())
+            bg = QtGui.QColor(T["track"]); bg.setAlpha(200)
+            p.fillRect(lr_, bg)
+            p.setPen(QtGui.QColor(T["green"]))
+            p.drawText(lr_, QtCore.Qt.AlignCenter, lab)
     p.setPen(QtGui.QPen(QtGui.QColor(T["red"]), 1, QtCore.Qt.DashLine))
     p.drawLine(QtCore.QPointF(g.left(), y(alarm)), QtCore.QPointF(g.right(), y(alarm)))
+    hms_ = lambda v: datetime.datetime.fromtimestamp(v).strftime("%H:%M:%S")
+    # service items (Planning Center / by hand): a lane along the top with each item's name
+    top = g.top()
+    if sess.items:
+        lane = fm.height() + 3
+        for i, (it0, title) in enumerate(sess.items):
+            it1 = sess.items[i + 1][0] if i + 1 < len(sess.items) else t1 + 1
+            if it1 <= t0 or it0 > t1:
+                continue
+            xa, xb = x(max(it0, t0)), x(min(it1, t1 + 1))
+            box = QtCore.QRectF(xa, g.top(), max(xb - xa, 1), lane)
+            c = QtGui.QColor(T["accent"]); c.setAlpha(70 if i % 2 else 40)
+            p.fillRect(box, c)
+            p.setPen(QtGui.QPen(QtGui.QColor(T["accent"]), 1))
+            p.drawLine(QtCore.QPointF(xa, g.top()), QtCore.QPointF(xa, g.bottom()))
+            p.setPen(QtGui.QColor(T["fg"]))
+            if box.width() > 24:
+                p.drawText(box.adjusted(3, 0, -2, 0), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+                           fm.elidedText(title, QtCore.Qt.ElideRight, box.width() - 5))
+            hits.append((xa, g.top() + lane / 2, f"{hms_(it0)}  ▶ {title}"))
+        top += lane + 1
+    p.setPen(QtGui.QColor(T["dim"]))
+    legend = "▮ LAeq 1 s   — LAeq 1 min   ◆ markers   ⚠ alarms   · events" + ("   ▭ target" if spans else "")
+    lr = QtCore.QRectF(g.left() + 6, top + 1, g.width() - 12, fm.height())
+    p.drawText(lr, QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, legend)
+    # other events: a quiet dotted line; alarms: a red line with ⚠ at the bottom (hover for the text)
+    kinds = sess.event_kinds + ["event"] * (len(sess.events) - len(sess.event_kinds))
+    for (et, txt), kind in zip(sess.events, kinds):
+        if not t0 <= et <= t1 or txt.startswith("Item: "):      # items have their own lane
+            continue
+        ex = x(et)
+        if kind == "alarm":
+            p.setPen(QtGui.QPen(QtGui.QColor(T["red"]), 1.5))
+            p.drawLine(QtCore.QPointF(ex, top), QtCore.QPointF(ex, g.bottom()))
+            p.setPen(QtGui.QColor(T["red"]))
+            p.drawText(QtCore.QRectF(ex - 10, g.bottom() - fm.height() - 1, 20, fm.height()),
+                       QtCore.Qt.AlignCenter, "⚠")
+            hits.append((ex, g.bottom() - fm.height() / 2, f"{hms_(et)}  ⚠ {txt}"))
+        else:
+            c = QtGui.QColor(T["dim"])
+            p.setPen(QtGui.QPen(c, 1, QtCore.Qt.DotLine))
+            p.drawLine(QtCore.QPointF(ex, top), QtCore.QPointF(ex, g.bottom()))
+            p.setPen(QtCore.Qt.NoPen); p.setBrush(c)
+            p.drawEllipse(QtCore.QPointF(ex, g.bottom() - 3), 2.5, 2.5)
+            p.setBrush(QtCore.Qt.NoBrush)
+            hits.append((ex, g.bottom() - 3, f"{hms_(et)}  · {txt}"))
+    # markers: a yellow line with a labelled flag
     last_x, row = -1e9, 0
     for mt, txt in sess.markers:
         if t0 <= mt <= t1:
             mx = x(mt)
             row = row + 1 if mx - last_x < 120 else 0     # stagger labels that would overlap
             last_x = mx
-            p.setPen(QtGui.QPen(QtGui.QColor(T["yellow"]), 1))
-            p.drawLine(QtCore.QPointF(mx, g.top()), QtCore.QPointF(mx, g.bottom()))
-            p.drawText(QtCore.QPointF(mx + 3, g.top() + fm.ascent() + (row % 4) * fm.height()), txt[:24])
-    for et, _ in sess.events:
-        if t0 <= et <= t1:
-            p.setPen(QtGui.QPen(QtGui.QColor(T["red"]), 2))
-            p.drawLine(QtCore.QPointF(x(et), g.bottom() - 6), QtCore.QPointF(x(et), g.bottom()))
-    p.setPen(QtGui.QColor(T["dim"]))
-    p.drawText(g.adjusted(6, 2, 0, 0), QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop,
-               "▮ LAeq 1 s   — LAeq 1 min   ┆ markers")
+            p.setPen(QtGui.QPen(QtGui.QColor(T["yellow"]), 1.5))
+            p.drawLine(QtCore.QPointF(mx, top), QtCore.QPointF(mx, g.bottom()))
+            lab = "◆ " + txt[:24]
+            fy = top + 1 + (row % 4) * (fm.height() + 2)
+            flag = QtCore.QRectF(mx, fy, fm.horizontalAdvance(lab) + 8, fm.height() + 1)
+            if flag.right() > g.right():                   # near the right edge: flag points left
+                flag.moveRight(mx)
+            bg = QtGui.QColor(T["yellow"]); bg.setAlpha(225)
+            p.fillRect(flag, bg)
+            p.setPen(QtGui.QColor("#1b1e23"))
+            p.drawText(flag, QtCore.Qt.AlignCenter, lab)
+            hits.append((mx, flag.center().y(), f"{hms_(mt)}  ◆ {txt}"))
+    if highlight is not None and t0 <= highlight <= t1:
+        hx = x(highlight)
+        c = QtGui.QColor(T["fg"]); c.setAlpha(90)
+        p.fillRect(QtCore.QRectF(hx - 3, g.top(), 6, g.height()), c)
     p.restore()
+    return hits
 
 
 class SessionGraph(QtWidgets.QWidget):
+    """The session panel's graph. Hover a marker, alarm, event or item for its time and text; picking a row in
+    the list highlights it here."""
     def __init__(self, main):
         super().__init__()
         self.main = main
         self.setMinimumHeight(150)
+        self.setMouseTracking(True)
+        self.hits = []
+        self.highlight = None
 
     def paintEvent(self, _):
         p = QtGui.QPainter(self)
         c = self.main.cfg
-        paint_session_graph(p, self.rect().adjusted(2, 2, -2, -2), self.main.session, c["session_view"],
-                            c["alarm"], c["alarm"] - c["warn_gap"])
+        self.hits = paint_session_graph(p, self.rect().adjusted(2, 2, -2, -2), self.main.session,
+                                        c["session_view"], c["alarm"], c["alarm"] - c["warn_gap"],
+                                        highlight=self.highlight)
+
+    def tip_at(self, pos):
+        near = [(abs(hx - pos.x()) + 0.3 * abs(hy - pos.y()), tip) for hx, hy, tip in self.hits
+                if abs(hx - pos.x()) <= 6]
+        return min(near)[1] if near else None
+
+    def mouseMoveEvent(self, e):
+        tip = self.tip_at(e.position())
+        if tip:
+            QtWidgets.QToolTip.showText(e.globalPosition().toPoint(), tip, self)
+        else:
+            QtWidgets.QToolTip.hideText()
 
 
 # -------------------------------------------------------------- panels ----
@@ -2543,6 +2708,15 @@ class MeterPanel(QtWidgets.QWidget):
         hr.addWidget(self.thumb); hr.addWidget(self.main_tile.v, 1)
         ml.insertLayout(1, hr)
         self.thumb_row = hr
+        self.target_note = QtWidgets.QLabel("")
+        self.target_note.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self.target_note.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.target_note.setToolTip("Level target for this part of the service, judged on LAeq 1 min "
+                                    "(Settings → Targets). Click to switch, or press T.")
+        self.target_note.setCursor(QtCore.Qt.PointingHandCursor)
+        self.target_note.mousePressEvent = lambda e: main.cycle_target()
+        self.target_note.hide()
+        ml.itemAt(0).layout().insertWidget(1, self.target_note, 2)
         self.history = HistoryStrip(main.cfg["history_secs"])
         self.bar = LevelBar()
         ml.addWidget(self.history, 1)
@@ -2638,6 +2812,12 @@ class MeterPanel(QtWidgets.QWidget):
             self.reflow()
         self.banner.setStyleSheet(f"QPushButton {{ background:{T['banner']}; color:{T['red']}; border:1px solid "
                                   f"{T['red']}; font-weight:700; font-size:12pt; padding:8px; }}")
+
+    def set_target_note(self, text, color):
+        self.target_note.setVisible(bool(text))
+        self.target_note.setText(text)
+        self.target_note.setStyleSheet(f"color:{color}; font-size:{9 if COMPACT else 11}pt; font-weight:600; "
+                                       "background:transparent;")
 
     def flash(self, text):
         self.banner.setText("⚠  " + text)
@@ -2868,6 +3048,8 @@ class SessionPanel(QtWidgets.QWidget):
         side = QtWidgets.QVBoxLayout(side_w); side.setContentsMargins(0, 0, 0, 0)
         side.addWidget(QtWidgets.QLabel("Markers & events"))
         self.events = QtWidgets.QListWidget()
+        self.events.setToolTip("Pick a row to highlight it on the graph. Hover the graph for details.")
+        self.events.currentItemChanged.connect(self._pick_event)
         side.addWidget(self.events, 1)
         side.addWidget(QtWidgets.QLabel("Alarms"))
         self.rules = QtWidgets.QTableWidget(0, 3)
@@ -2906,6 +3088,10 @@ class SessionPanel(QtWidgets.QWidget):
 
     def _view(self, t):
         self.main.cfg["session_view"] = self.views[t]
+        self.graph.update()
+
+    def _pick_event(self, it, _prev=None):
+        self.graph.highlight = it.data(QtCore.Qt.UserRole) if it is not None else None
         self.graph.update()
 
     def load_rules(self):
@@ -2956,6 +3142,7 @@ class SessionPanel(QtWidgets.QWidget):
             it.setForeground(QtGui.QColor(T["red"]))
         elif kind == "marker":
             it.setForeground(QtGui.QColor(T["yellow"]))
+        it.setData(QtCore.Qt.UserRole, t)
         self.events.addItem(it)
         self.events.scrollToBottom()
 
@@ -3570,7 +3757,11 @@ class MiniMeter(QtWidgets.QWidget):
         self.val.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         self.sub = QtWidgets.QLabel("")
         self.sub.setAlignment(QtCore.Qt.AlignRight)
-        col.addWidget(self.val); col.addWidget(self.sub)
+        self.tgt = QtWidgets.QLabel("")
+        self.tgt.setAlignment(QtCore.Qt.AlignRight)
+        self.tgt.setToolTip("Level target (right-click to switch, or press T in the main window)")
+        self.tgt.hide()
+        col.addWidget(self.val); col.addWidget(self.sub); col.addWidget(self.tgt)
         h.addLayout(col, 1)
         btns = QtWidgets.QVBoxLayout(); btns.setSpacing(0)
         self.pin = QtWidgets.QToolButton(); self.pin.setText("📌"); self.pin.setCheckable(True)
@@ -3590,6 +3781,25 @@ class MiniMeter(QtWidgets.QWidget):
                            f"QToolButton {{ background:transparent; border:none; color:{T['dim']}; font-size:11pt; padding:0; }}"
                            f"QToolButton:checked, QToolButton:hover {{ color:{T['fg']}; }}")
         self.sub.setStyleSheet(f"color:{T['dim']}; font-size:8pt; background:transparent;")
+
+    def set_target_note(self, text, color):
+        if bool(text) != self.tgt.isVisible():
+            self.tgt.setVisible(bool(text))
+            self.setFixedSize(290, 100 if text else 84)
+        self.tgt.setText(text)
+        self.tgt.setStyleSheet(f"color:{color}; font-size:9pt; font-weight:600; background:transparent;")
+
+    def contextMenuEvent(self, e):
+        m = QtWidgets.QMenu(self)
+        cur = self.main.cfg.get("target") or ""
+        for tg in self.main.cfg.get("targets", []) + [None]:
+            name = tg["name"] if tg else ""
+            a = m.addAction(target_label(tg), lambda n=name: self.main.set_target(n))
+            a.setCheckable(True); a.setChecked(name == cur)
+        m.addSeparator()
+        m.addAction("Drop marker", lambda: self.main.add_marker())
+        m.addAction("Back to full view", self.main.exit_mini)
+        m.exec(e.globalPos())
 
     def set_on_top(self, on, show=True):
         self.main.cfg["mini_on_top"] = on
@@ -4941,6 +5151,39 @@ class SettingsDialog(QtWidgets.QDialog):
             cal.setToolTip("Calibrate a mic profile: acoustic calibrator, cal file, numbers by hand or pink noise")
             f.addRow("Mic calibration", h_group(cal, pink))
 
+        # --- level targets
+        tw = QtWidgets.QWidget(); tabs.addTab(tw, "Targets")
+        tv = QtWidgets.QVBoxLayout(tw)
+        tv.addWidget(QtWidgets.QLabel("Level ranges to aim for, e.g. Worship 80–90 dB or Speaking 65–70 dB.\n"
+                                      "The active one shows as a green band and an \"in range\" note on the meter,\n"
+                                      "the mini meter and the session graph. Switch with the 🎯 picker or press T."))
+        self.tg_table = QtWidgets.QTableWidget(0, 3)
+        self.tg_table.setHorizontalHeaderLabels(["Name", "From (dB)", "To (dB)"])
+        self.tg_table.verticalHeader().setVisible(False)
+        th = self.tg_table.horizontalHeader()
+        th.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+        th.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
+        th.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
+        for tg in cfg.get("targets", []):
+            self._add_target_row(tg)
+        tv.addWidget(self.tg_table, 1)
+        tb_ = QtWidgets.QHBoxLayout()
+        add = QtWidgets.QPushButton("+ Add target")
+        add.clicked.connect(lambda: self._add_target_row(dict(name=f"Target {self.tg_table.rowCount() + 1}",
+                                                              lo=75.0, hi=85.0), edit=True))
+        rem = QtWidgets.QPushButton("− Remove")
+        rem.clicked.connect(self._remove_target_row)
+        tb_.addWidget(add); tb_.addWidget(rem); tb_.addStretch()
+        tv.addLayout(tb_)
+        tf = QtWidgets.QFormLayout()
+        self.tg_src = QtWidgets.QComboBox()
+        for k, label in TARGET_SRCS.items():
+            self.tg_src.addItem(label, k)
+        self.tg_src.setCurrentIndex(max(0, self.tg_src.findData(cfg.get("target_src", "leq1m"))))
+        self.tg_src.setToolTip("What the \"in range / over / under\" note compares against the target")
+        tf.addRow("Judge the target on", self.tg_src)
+        tv.addLayout(tf)
+
         # --- display
         f = page("Display")
         self.theme = QtWidgets.QComboBox(); self.theme.addItems(["Follow system", "Dark", "Light"])
@@ -5014,6 +5257,42 @@ class SettingsDialog(QtWidgets.QDialog):
         bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
         outer.addWidget(bb)
 
+    def _add_target_row(self, tg, edit=False):
+        r = self.tg_table.rowCount()
+        self.tg_table.insertRow(r)
+        self.tg_table.setItem(r, 0, QtWidgets.QTableWidgetItem(tg["name"]))
+        for c, k in ((1, "lo"), (2, "hi")):
+            sp = QtWidgets.QDoubleSpinBox(); sp.setRange(30, 130); sp.setDecimals(1); sp.setSingleStep(1)
+            sp.setValue(float(tg[k])); sp.setSuffix(" dB")
+            self.tg_table.setCellWidget(r, c, sp)
+        self.tg_table.resizeRowsToContents()
+        if edit:
+            self.tg_table.setCurrentCell(r, 0)
+            self.tg_table.editItem(self.tg_table.item(r, 0))
+
+    def _remove_target_row(self):
+        r = self.tg_table.currentRow()
+        if r < 0:
+            r = self.tg_table.rowCount() - 1
+        if r >= 0:
+            self.tg_table.removeRow(r)
+
+    def targets(self):
+        """The edited target list: blank names dropped, duplicates renamed, From/To put in order."""
+        out, seen = [], set()
+        for r in range(self.tg_table.rowCount()):
+            it = self.tg_table.item(r, 0)
+            name = (it.text() if it else "").strip()
+            if not name:
+                continue
+            base, n = name, 2
+            while name in seen:
+                name = f"{base} {n}"; n += 1
+            seen.add(name)
+            lo, hi = sorted((self.tg_table.cellWidget(r, 1).value(), self.tg_table.cellWidget(r, 2).value()))
+            out.append(dict(name=name, lo=lo, hi=hi))
+        return out
+
     def _browse(self, edit):
         d = QtWidgets.QFileDialog.getExistingDirectory(self, "Choose folder", edit.text() or os.path.expanduser("~"))
         if d:
@@ -5058,7 +5337,8 @@ class SettingsDialog(QtWidgets.QDialog):
                    companion_port=self.cp.value(), companion_button=self.cb.text().strip(),
                    companion_layout=self.clay.currentData(),
                    ndi_name=self.ndi_name.text().strip() or "ServiceSPL", ndi_size=self.ndi_size.currentText(),
-                   ndi_transparent=self.ndi_tr.isChecked(), ndi_lib=self.ndi_lib.text().strip())
+                   ndi_transparent=self.ndi_tr.isChecked(), ndi_lib=self.ndi_lib.text().strip(),
+                   targets=self.targets(), target_src=self.tg_src.currentData())
 
 
 # ---------------------------------------------------------- PDF report ----
@@ -5120,6 +5400,14 @@ def write_pdf_report(path, sess, cfg, profile_name, prof, plan_label=""):
         paint_session_graph(p, QtCore.QRectF(0, y, W, gh), sess, 0, cfg["alarm"], cfg["alarm"] - cfg["warn_gap"],
                             small_font=7)
         y += gh + 14
+        tstats = [ts for ts in sess.target_stats() if ts["secs"] > 0]
+        if tstats:
+            y += text("Level targets (LAeq 1 min)", 12, True)
+            for ts in tstats:
+                n = ts["secs"]
+                y += text(f"🎯 {target_label(ts['target'])}   ·   {hms(n)}   ·   in range {100 * ts['inr'] / n:.0f} %   ·   "
+                          f"over {100 * ts['over'] / n:.0f} %   ·   under {100 * ts['under'] / n:.0f} %", 9)
+            y += 10
         if sess.items:
             y += text("Service items", 12, True)
             cx = [0, W * 0.42, W * 0.52, W * 0.62, W * 0.72, W * 0.82, W * 0.91]
@@ -5420,6 +5708,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pending = []      # per-second records waiting to be logged
         self.pending_notes = []
         self.session = Session()
+        self.session.targets.append((time.time(), self.active_target()))
         self.alarm_armed = {}
         self.dose_flags = set()
         self.last_rec = {}
@@ -5446,6 +5735,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.meter.set_vu(True)
         self.populate_devices()
         self.restore_layout()
+        self.refresh_targets()
         self._adopt_shortcuts()
         self.update_compact()
         self.update_menubar_meter()
@@ -5627,6 +5917,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.red_at.valueChanged.connect(self.set_red_at)
         red_tip = InfoTip(GLOSSARY["Red at"]); red_tip.setContentsMargins(4, 0, 4, 0)
         rl.addWidget(lbl); rl.addWidget(self.red_at); rl.addWidget(red_tip)
+        tgt = QtWidgets.QWidget()
+        tl = QtWidgets.QHBoxLayout(tgt); tl.setContentsMargins(0, 0, 0, 0); tl.setSpacing(2)
+        self.target_cb = QtWidgets.QComboBox()
+        self.target_cb.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
+        self.target_cb.setToolTip("Level target for this part of the service (press T to switch). "
+                                  "Edit the targets in Settings → Targets.")
+        self.target_cb.activated.connect(lambda i: self.set_target(self.target_cb.itemData(i)))
+        tl.addWidget(QtWidgets.QLabel("  🎯 ")); tl.addWidget(self.target_cb)
         st = QtWidgets.QPushButton("Settings…"); st.clicked.connect(self.settings)
         self.top_bar = ReorderBar("top")
         # input device, channel and mic profile live in Settings → Input (kept here, hidden, as the source of truth)
@@ -5636,6 +5934,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.top_bar.add(key, w)
         self.top_bar.divider("div_top1")
         self.top_bar.add("red_at", red)
+        self.top_bar.add("target", tgt)
         self.top_bar.divider("div_top2")
         self.top_bar.add("settings", st)
         top_act = tb.addWidget(self.top_bar)
@@ -5816,6 +6115,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tm.addAction("Calibrate with pink noise from my speakers…", self.calibrate_pink)
         tm.addAction("Drop marker", lambda: self.add_marker(), QtGui.QKeySequence("M"))
         tm.addAction("Marker with note…", self.add_marker_note, QtGui.QKeySequence("Shift+M"))
+        tm.addAction("Next level target", self.cycle_target, QtGui.QKeySequence("T"))
         tm.addAction("Reset Leq / Max / Peak", self.reset_stats, QtGui.QKeySequence("Ctrl+Shift+R"))
         tm.addAction("Reset dose", self.dose_panel.reset)
         tm.addAction("Logging schedule…", self.edit_schedule)
@@ -6014,7 +6314,7 @@ class MainWindow(QtWidgets.QMainWindow):
     SHORTCUTS = [
         ("Meter", [("Ctrl+R", "Start / stop the meter"), ("Ctrl+L", "Logging on / off"),
                    ("Ctrl+Shift+R", "Reset Leq / Max / Peak / Ln")]),
-        ("Session", [("M", "Drop a marker"), ("Shift+M", "Marker with a note"),
+        ("Session", [("M", "Drop a marker"), ("Shift+M", "Marker with a note"), ("T", "Next level target"),
                      ("Ctrl+E", "Export session CSV"), ("Ctrl+P", "PDF report")]),
         ("Panels", [("Ctrl+1", "RTA"), ("Ctrl+2", "Spectrogram"), ("Ctrl+3", "Session"),
                     ("Ctrl+4", "Dosimeter pop-up"), ("Ctrl+5", "Planning Center pop-up"),
@@ -6378,8 +6678,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def settings(self):
         d = SettingsDialog(self.cfg, self)
+        old_tg = self.active_target()
         if exec_in_window(d):
             d.apply(self.cfg)
+            names = [tg["name"] for tg in self.cfg["targets"]]
+            if self.cfg.get("target") and self.cfg["target"] not in names:
+                self.cfg["target"] = names[0] if names else ""
+            if self.active_target() != old_tg:       # edited / removed: log it and redraw from now on
+                self.set_target(self.cfg["target"], quiet=True)
+            else:
+                self.refresh_targets()
             self.apply_input(d)
             if self.engine:
                 self.engine.long_min = self.cfg["long_leq_min"]
@@ -6420,6 +6728,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.session.markers.append((t, text))
         else:
             self.session.events.append((t, text))
+            self.session.event_kinds.append(kind)
         self.pending_notes.append(("◆ " if kind == "marker" else "⚠ " if kind == "alarm" else "") + text)
         self.session_panel.add_event_row(t, text, kind)
 
@@ -6440,6 +6749,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if r != QtWidgets.QMessageBox.Yes:
                 return
         self.session = Session()
+        self.session.targets.append((time.time(), self.active_target()))
         self.session.cal_info = self.active_profile().get("cal_info", "")
         self.session_panel.events.clear()
         self.alarm_armed = {}
@@ -6787,6 +7097,7 @@ class MainWindow(QtWidgets.QMainWindow):
             g = self.geometry()
             self.mini.move(g.right() - 300, g.top() + 10)
         self.mini.thumb.setState(self.thumb.state)
+        self.update_target_note(force=True)
         self.mini.show()
         self.hide()
 
@@ -6800,6 +7111,75 @@ class MainWindow(QtWidgets.QMainWindow):
         self.apply_cfg_to_ui()
         self.meter.bar.update(); self.meter.history.update()
         self.save_cfg()
+
+    # ---------- level targets (Worship 80–90, Speaking 65–70...)
+    def active_target(self):
+        name = self.cfg.get("target") or ""
+        return next((dict(tg) for tg in self.cfg.get("targets", []) if tg["name"] == name), None)
+
+    def set_target(self, name, quiet=False):
+        """Switch the level target (None / "" = off). Logged as an event and drawn on the session graph."""
+        name = name or ""
+        if name == (self.cfg.get("target") or "") and not quiet:
+            self.refresh_targets()
+            return
+        self.cfg["target"] = name
+        tg = self.active_target()
+        self.session.targets.append((time.time(), tg))
+        if not quiet:
+            self.add_event(f"Target: {target_label(tg)}" if tg else "Target off")
+            self.status.showMessage(f"Target: {target_label(tg)}" if tg else "Target off", 3000)
+        self.refresh_targets()
+        self.save_cfg()
+
+    def cycle_target(self):
+        names = [tg["name"] for tg in self.cfg.get("targets", [])] + [""]
+        cur = self.cfg.get("target") or ""
+        self.set_target(names[(names.index(cur) + 1) % len(names)] if cur in names else names[0])
+
+    def refresh_targets(self):
+        """Fill the toolbar picker and hand the band to the history strip / bar."""
+        cb = self.target_cb
+        cb.blockSignals(True)
+        cb.clear()
+        for tg in self.cfg.get("targets", []):
+            cb.addItem(target_label(tg), tg["name"])
+        cb.addItem("No target", "")
+        cb.setCurrentIndex(max(0, cb.findData(self.cfg.get("target") or "")))
+        cb.blockSignals(False)
+        tg = self.active_target()
+        self.meter.history.target = tg
+        self.meter.bar.target = tg
+        self.meter.history.update(); self.meter.bar.update()
+        self.update_target_note(force=True)
+
+    def target_reading(self):
+        if self.cfg.get("target_src") == "live" and self.engine is not None and self.running():
+            return self.engine.level(self.cfg["main_weight"], self.cfg["main_time"])
+        return self.last_1m if self.running() else float("nan")
+
+    def target_note(self):
+        """(text, short text, color, state) for the target note on the meter / mini meter."""
+        tg = self.active_target()
+        if tg is None:
+            return "", "", T["dim"], None
+        v = self.target_reading()
+        st = target_state(v, tg)
+        how = {"in": "✓ in range", "under": f"▼ {tg['lo'] - v:.0f} dB under",
+               "over": f"▲ {v - tg['hi']:.0f} dB over"}.get(st, "waiting for 1 min of level"
+                                                           if self.running() else "meter stopped")
+        col = {"in": T["green"], "under": T["accent"], "over": T["yellow"]}.get(st, T["dim"])
+        return (f"🎯 {target_label(tg)}  ·  {how}", f"🎯 {tg['name']} {tg['lo']:g}–{tg['hi']:g} · {how}", col, st)
+
+    def update_target_note(self, force=False):
+        text, short, col, st = self.target_note()
+        key = (text, col)
+        if not force and key == getattr(self, "_tgt_key", None):
+            return
+        self._tgt_key = key
+        self.meter.set_target_note(text, col)
+        if self.mini is not None:
+            self.mini.set_target_note(short, col)
 
     def color_for(self, v):
         if v is None or not np.isfinite(v):
@@ -6816,6 +7196,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._last_sec = now_s
             self.check_schedule()
             self.pco_panel.tick()
+            self.update_target_note()
         e = self.engine
         if not self.running():
             return
@@ -6856,11 +7237,14 @@ class MainWindow(QtWidgets.QMainWindow):
         w, t = self.cfg["main_weight"], self.cfg["main_time"]
         sub = (f"L{w}{t}  ·  1 min {fmt(self.last_1m).strip()}  ·  red at {self.cfg['alarm']:.0f}"
                + ("  ·  ● REC" if self.log_writer else ""))
+        self.update_target_note()
+        tg = self.active_target()
         if self.mini is not None and self.mini.isVisible():
             self.mini.update_view(main, col, self.thumb.state, sub)
         if self.web:
             self.web.state = {"value": round(main, 1) if np.isfinite(main) else None,
-                              "color": col, "state": self.thumb.state, "sub": sub}
+                              "color": col, "state": self.thumb.state,
+                              "sub": sub + (f"  ·  {self.target_note()[1]}" if tg else "")}
         if self.menubar_meter:
             self.menubar_meter.set(main, col)
         lr = self.last_rec
@@ -6875,7 +7259,10 @@ class MainWindow(QtWidgets.QMainWindow):
                    "dose": f"{e.dose[2].dose * 100:.0f}%", "state": state,
                    "color": QtGui.QColor(PALETTES["dark"][{"bad": "red", "warn": "yellow", "good": "green"}[state]]).name(),
                    "label": f"L{w}{t}", "item": self.current_item, "red_at": self.cfg["alarm"],
-                   "recording": bool(self.log_writer), "profile": self.cfg["profile"]}
+                   "recording": bool(self.log_writer), "profile": self.cfg["profile"],
+                   "target": target_label(tg) if tg else "", "target_lo": tg["lo"] if tg else None,
+                   "target_hi": tg["hi"] if tg else None,
+                   "target_state": target_state(self.target_reading(), tg) or ""}
             if self.web:
                 self.web.api = api
             if self.cfg["companion_on"]:
