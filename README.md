@@ -152,6 +152,18 @@ calibrated, and turns yellow when the calibration is more than 30 days old.
 
 **Reset** clears Leq/max/peak/Ln. It doesn't touch the dose or the session history.
 
+### Level targets (🎯)
+Pick a target with the **🎯** box on the top toolbar (or press **T** to step through them, or right-click the mini
+meter). Defaults: **Worship 80–90 dB** and **Speaking 65–70 dB**. The active target shows as:
+- a note next to the big number, e.g. "🎯 Worship 80–90 dB · ✓ in range" (green), "▲ 3 dB over" (yellow) or
+  "▼ 5 dB under" (blue), plus a green band on the history strip / level bar;
+- a third line on the mini meter;
+- a green band on the session graph for as long as it was selected, and a "Level targets" section in the PDF
+  report with the % of time in range / over / under.
+
+The note is judged on **LAeq 1 min** by default so it doesn't flicker; switch to the live meter in
+**Settings → Targets**, where you can also rename, add, remove and change the ranges.
+
 ### Standards
 - A and C weighting: IEC 61672-1 Class 1 tolerance (checked automatically at 44.1, 48 and 96 kHz, see `tests/`).
 - Fast 125 ms / Slow 1 s exponential time weighting, checked with the IEC tone-burst and decay-rate tests.
@@ -188,17 +200,28 @@ pace projects over 100 %, and if any peak hits 140 dB. **Reset dose** at the sta
 running across Stop/Start. Guidance only; use a certified dosimeter for compliance records.
 
 ### Session · markers · alarms · export
-- Time history of the whole session (last 10 min / hour / 4 h / everything), markers in yellow, alarms as red ticks.
+- Time history of the whole session (last 10 min / hour / 4 h / everything) with everything that happened on it:
+  service items as a labelled lane along the top, **◆ markers** as yellow flags with their note, **⚠ alarms** as red
+  lines, other events (target changes, resets, calibration, logging) as dotted lines, and the 🎯 target band.
+  Hover any of them for the time and text; pick a row in *Markers & events* to highlight it on the graph.
+- **Zoom and scroll**: scroll wheel or trackpad pinch zooms around the pointer (or ＋ / －); drag the graph, swipe
+  sideways, Shift+wheel or use the scroll bar to move in time. **⏵ Back to live** (or double-click) follows the live end again.
 - **◆ Marker** or press **M**. **Shift+M** asks for a note ("Sermon", "Band in").
 - **Alarms**: each rule (metric + threshold) fires once when crossed: red banner, beep (optional), log entry. It
   re-arms 1 dB below. Metrics: LAS, LAeq 1 min, LAeq long, LCeq long, LCpeak, LAFmax, OSHA HC dose %, NIOSH dose %.
   Defaults: LAeq 15 min ≥ 100, LCpeak ≥ 135.
 - **Export CSV…** (one row per second for the whole session), **PDF report…**, **New session**, **Schedule…**.
-- Venue and Operator fields go on the report.
+- The **Date / Service** and Operator fields go on the report. Once logging starts, the log CSV, the PDF report and the session CSV for that session all go in the same folder.
 
 ### Service · Planning Center Live
 ServiceSPL follows **Services Live**: when whoever runs Live advances to the next item, a new item starts, the log rows
 get stamped with it, and the levels are kept per item. Setup takes about 3 minutes, once.
+
+**Level summary on the plan**: tick *Post a level summary to the plan when logging stops* (or press **Post summary
+now**) and ServiceSPL adds a plan note with LAeq, max, % in each target range, alarms and markers. It goes in a note
+category called Sound / Audio / Production if you have one, otherwise the first category. Planning Center doesn't let
+apps attach files to plans, so the PDF itself stays in your log / auto-save folder. The token's account needs
+**Editor** rights on the service type.
 
 **1. Make a Personal Access Token (in your browser)**
 1. Sign in to Planning Center with an account that can **see the plans** you want to follow (Services *Viewer* or higher
