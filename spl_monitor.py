@@ -2608,27 +2608,36 @@ def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8, highlight
     legend = "▮ LAeq 1 s   — LAeq 1 min   ◆ markers   ⚠ alarms   · events" + ("   ▭ target" if spans else "")
     lr = QtCore.QRectF(g.left() + 6, top + 1, g.width() - 12, fm.height())
     p.drawText(lr, QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, legend)
-    # other events: a quiet dotted line; alarms: a red line with ⚠ at the bottom (hover for the text)
+    # alarms: a bold red line with a red "⚠ text" chip; other events: a grey dashed line with a grey chip.
+    # Chips sit near the bottom and stack upwards when they'd overlap. Target changes show as the band itself.
     kinds = sess.event_kinds + ["event"] * (len(sess.events) - len(sess.event_kinds))
+    last_x, row = -1e9, 0
     for (et, txt), kind in zip(sess.events, kinds):
         if not t0 <= et <= t1 or txt.startswith("Item: "):      # items have their own lane
             continue
         ex = x(et)
-        if kind == "alarm":
-            p.setPen(QtGui.QPen(QtGui.QColor(T["red"]), 1.5))
-            p.drawLine(QtCore.QPointF(ex, top), QtCore.QPointF(ex, g.bottom()))
-            p.setPen(QtGui.QColor(T["red"]))
-            p.drawText(QtCore.QRectF(ex - 10, g.bottom() - fm.height() - 1, 20, fm.height()),
-                       QtCore.Qt.AlignCenter, "⚠")
-            hits.append((ex, g.bottom() - fm.height() / 2, f"{hms_(et)}  ⚠ {txt}"))
-        else:
-            c = QtGui.QColor(T["dim"])
-            p.setPen(QtGui.QPen(c, 1, QtCore.Qt.DotLine))
-            p.drawLine(QtCore.QPointF(ex, top), QtCore.QPointF(ex, g.bottom()))
-            p.setPen(QtCore.Qt.NoPen); p.setBrush(c)
-            p.drawEllipse(QtCore.QPointF(ex, g.bottom() - 3), 2.5, 2.5)
-            p.setBrush(QtCore.Qt.NoBrush)
-            hits.append((ex, g.bottom() - 3, f"{hms_(et)}  · {txt}"))
+        alarm_ev = kind == "alarm"
+        col = QtGui.QColor(T["red"] if alarm_ev else T["fg"])
+        if not alarm_ev:
+            col.setAlpha(170)
+        p.setPen(QtGui.QPen(col, 2 if alarm_ev else 1.2, QtCore.Qt.SolidLine if alarm_ev else QtCore.Qt.DashLine))
+        p.drawLine(QtCore.QPointF(ex, top), QtCore.QPointF(ex, g.bottom()))
+        hits.append((ex, g.bottom() - fm.height(), f"{hms_(et)}  {'⚠' if alarm_ev else '·'} {txt}"))
+        if txt.startswith("Target"):
+            continue
+        lab = ("⚠ " if alarm_ev else "") + txt[:28]
+        row = row + 1 if ex - last_x < 140 else 0
+        last_x = ex
+        cw = fm.horizontalAdvance(lab) + 8
+        chip = QtCore.QRectF(ex, g.bottom() - (row % 3 + 1) * (fm.height() + 3), cw, fm.height() + 1)
+        if chip.right() > g.right():
+            chip.moveRight(ex)
+        bg = QtGui.QColor(T["red"] if alarm_ev else T["panel"]); bg.setAlpha(235)
+        p.fillRect(chip, bg)
+        p.setBrush(QtCore.Qt.NoBrush)              # the PDF leaves a fill brush set: keep the chip's own color
+        p.setPen(QtGui.QPen(col, 1)); p.drawRect(chip)
+        p.setPen(QtGui.QColor("#ffffff" if alarm_ev else T["fg"]))
+        p.drawText(chip, QtCore.Qt.AlignCenter, lab)
     # markers: a yellow line with a labelled flag
     last_x, row = -1e9, 0
     for mt, txt in sess.markers:
@@ -2636,7 +2645,7 @@ def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8, highlight
             mx = x(mt)
             row = row + 1 if mx - last_x < 120 else 0     # stagger labels that would overlap
             last_x = mx
-            p.setPen(QtGui.QPen(QtGui.QColor(T["yellow"]), 1.5))
+            p.setPen(QtGui.QPen(QtGui.QColor(T["yellow"]), 2.5))
             p.drawLine(QtCore.QPointF(mx, top), QtCore.QPointF(mx, g.bottom()))
             lab = "◆ " + txt[:24]
             fy = top + fm.height() + 3 + (row % 4) * (fm.height() + 2)     # first row sits under the legend
