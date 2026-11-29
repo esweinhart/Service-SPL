@@ -5607,8 +5607,11 @@ def write_pdf_report(path, sess, cfg, profile_name, prof, plan_label=""):
             f = QtGui.QFont("Helvetica", size); f.setBold(bold)
             p.setFont(f); p.setPen(QtGui.QColor(color))
             fm = QtGui.QFontMetricsF(f, w)       # the PDF's own resolution, not the screen's (lines overlapped)
-            p.drawText(QtCore.QRectF(x, y, width or W - x, fm.height() * 1.2), align | QtCore.Qt.AlignVCenter, s)
-            return fm.height() * 1.25
+            box = QtCore.QRectF(x, y, width or W - x, 1e6)
+            flags = align | QtCore.Qt.AlignTop | QtCore.Qt.TextWordWrap      # long plan names wrap, not clip
+            h = max(fm.boundingRect(box, flags, s).height(), fm.height())
+            p.drawText(QtCore.QRectF(x, y + fm.height() * 0.1, box.width(), h), flags, s)
+            return h + fm.height() * 0.3
 
         y += text("SPL Session Report", 20, True)
         y += text(" · ".join(x for x in (cfg.get("venue") or ("" if plan_label else "Untitled session"), plan_label,
