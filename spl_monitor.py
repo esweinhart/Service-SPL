@@ -7980,9 +7980,64 @@ def check_https():
         return 1
 
 
+CRASH_LOG = (os.path.expanduser("~/Library/Logs/ServiceSPL/crash.log") if sys.platform == "darwin"
+             else os.path.join(CFG_DIR, "crash.log"))
+_crash_fh = None
+
+
+def install_crash_log():
+    """Write Python errors and hard crashes (segfaults) to a log file. A double-clicked app has no
+    terminal, so without this a startup crash just looks like the app vanishing."""
+    global _crash_fh
+    try:
+        import faulthandler
+        os.makedirs(os.path.dirname(CRASH_LOG), exist_ok=True)
+        _crash_fh = open(CRASH_LOG, "a", buffering=1)
+        _crash_fh.write(f"\n=== {APP_NAME} {APP_VERSION} started {datetime.datetime.now():%Y-%m-%d %H:%M:%S} "
+                        f"({sys.platform}, Python {sys.version.split()[0]}) ===\n")
+        faulthandler.enable(_crash_fh)
+    except Exception:
+        return
+    import traceback
+    prev = sys.excepthook
+
+    def hook(t, v, tb):
+        try:
+            _crash_fh.write(f"--- {datetime.datetime.now():%H:%M:%S} unhandled error ---\n")
+            traceback.print_exception(t, v, tb, file=_crash_fh)
+        except Exception:
+            pass
+        prev(t, v, tb)
+    sys.excepthook = hook
+
+
+def smoke_test(secs=6.0):
+    """Build check: open the real main window, let timers run for a few seconds, close it.
+    Exit code 0 = the app launches; anything else = it would crash on the user's machine."""
+    errors = []
+    prev = sys.excepthook
+
+    def hook(t, v, tb):
+        errors.append(t.__name__)
+        prev(t, v, tb)
+    sys.excepthook = hook
+    app = QtWidgets.QApplication.instance()
+
+    def done():
+        try:
+            HOST.close()
+        except Exception as e:
+            errors.append(repr(e))
+        print("SMOKE TEST " + ("FAILED: " + ", ".join(errors) if errors else "OK"), flush=True)
+        os._exit(1 if errors else 0)
+    QtCore.QTimer.singleShot(int(secs * 1000), done)
+    return app
+
+
 def main():
     if "--check-https" in sys.argv:
         sys.exit(check_https())
+    install_crash_log()
     QtWidgets.QApplication.setHighDpiScaleFactorRoundingPolicy(
         QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QtWidgets.QApplication(sys.argv)
@@ -7995,6 +8050,8 @@ def main():
     w = MainWindow()
     HOST = w
     w.show()
+    if "--smoke-test" in sys.argv:
+        smoke_test()
     sys.exit(app.exec())
 
 

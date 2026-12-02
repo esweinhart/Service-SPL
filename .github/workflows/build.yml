@@ -81,6 +81,10 @@ jobs:
           [ $bad = 0 ] || exit 1
           echo "--- HTTPS check (Planning Center needs a CA bundle inside the app) ---"
           "$APP/Contents/MacOS/ServiceSPL" --check-https
+          echo "--- launch check (opens the real window for a few seconds, fails if the app would crash) ---"
+          if ! "$APP/Contents/MacOS/ServiceSPL" --smoke-test; then
+            echo "crash log:"; cat ~/Library/Logs/ServiceSPL/crash.log || true; exit 1
+          fi
           ditto -c -k --keepParent "$APP" "ServiceSPL-Mac-AppleSilicon.zip"
           mkdir dmg && cp -R "$APP" dmg/ && ln -s /Applications dmg/Applications
           hdiutil create -volname ServiceSPL -srcfolder dmg -ov -format UDZO "ServiceSPL-Mac-AppleSilicon.dmg"
@@ -105,6 +109,8 @@ jobs:
       - name: Build .exe
         run: |
           pyinstaller --noconfirm --onefile --windowed --name ServiceSPL --icon assets/ServiceSPL.ico --collect-data _sounddevice_data --collect-data certifi spl_monitor.py
+          $p = Start-Process -FilePath dist\ServiceSPL.exe -ArgumentList "--smoke-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content "$env:APPDATA\ServiceSPL\crash.log" -ErrorAction SilentlyContinue; throw "Launch check failed ($($p.ExitCode))" }
           Compress-Archive -Path dist\ServiceSPL.exe -DestinationPath ServiceSPL-Windows.zip
       - uses: actions/upload-artifact@v5
         with:
