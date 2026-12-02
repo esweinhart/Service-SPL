@@ -366,6 +366,7 @@ NDI needs the free **NDI Tools** (or NDI runtime) installed on the computer: htt
 | Problem | Fix |
 |---|---|
 | Reads 20–30 dB, doesn't move | macOS is giving the app silence: System Settings → Privacy & Security → Microphone → ServiceSPL on. Then quit and reopen. (The rename means macOS asks for the mic once more.) |
+| Quits right after opening | Open it again: if the last start crashed, ServiceSPL resets the panel layout and starts clean. Errors are written to `~/Library/Logs/ServiceSPL/crash.log` (Mac) or `%APPDATA%\ServiceSPL\crash.log` (Windows); send that file along with a bug report. |
 | "ServiceSPL can't be opened" | Right-click → Open → Open, or Privacy & Security → Open Anyway. |
 | Levels way off with a UMIK cal file | Input volume must be 100 % in Audio MIDI Setup, and use the right file (0° vs 90°). Check with a calibrator. |
 | NOT CALIBRATED in the bottom bar | Run the Calibration wizard (Settings → Meter) for the active profile, or pick the right profile in the toolbar. |
