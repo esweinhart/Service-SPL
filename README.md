@@ -298,6 +298,8 @@ The menu bar shows `● 87.3` with the dot in green / yellow / red. Click it for
 
 **Mini meter graph:** click **▾** on the mini meter (or right-click → Level graph) to fold open the level history graph, **▴** to close it. It remembers how you left it.
 
+**Web view graph:** the web page has a **▾ graph** button (top left) that opens the same level graph with your target bands under the number; **▴ graph** closes it. Each browser remembers its own choice.
+
 ### Bitfocus Companion (Stream Deck)
 Also in the app: **Help → Guide → Stream Deck (Companion)**.
 

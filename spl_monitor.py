@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.4"
+APP_VERSION = "2.3.5"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -5409,6 +5409,14 @@ html,body{margin:0;height:100%;background:#121417;color:#e8e8e8;
 /* thumb and number sit together in the middle and scale with the window (any width or height) */
 #wrap{display:flex;align-items:center;justify-content:center;height:100%;padding:0 2vw;
   gap:min(2vw,3vh);box-sizing:border-box}
+/* level graph (open / close with the ▾ / ▴ button, remembered per browser) */
+#graph{display:none;height:38vh;padding:0 2vw 1vh;box-sizing:border-box}
+#graph canvas{width:100%;height:100%;display:block}
+body.g #wrap{height:62vh} body.g #graph{display:block}
+body.g #thumb{height:min(44vh,18vw)} body.g #val{font-size:min(36vh,14vw)} body.g #sub{font-size:min(6vh,2.4vw)}
+#gbtn{position:fixed;top:1.5vh;left:1.5vw;background:#262a30;color:#8a9099;border:1px solid #3a3f47;
+  border-radius:6px;font-size:14px;padding:2px 10px;cursor:pointer;opacity:.7;z-index:2}
+#gbtn:hover{opacity:1;color:#e8e8e8}
 #thumb{height:min(70vh,26vw);flex:none}
 #right{flex:none;text-align:left;min-width:0}
 #val{font-family:Consolas,Menlo,monospace;font-weight:700;font-size:min(55vh,19vw);line-height:1;white-space:nowrap}
@@ -5427,6 +5435,8 @@ html,body{margin:0;height:100%;background:#121417;color:#e8e8e8;
 </style></head><body>
 <div id="rec">● REC</div>
 <div id="wrap"><div id="thumb"></div><div id="right"><div id="val">--.-</div><div id="sub">connecting…</div></div></div>
+<div id="graph"><canvas id="cv"></canvas></div>
+<button id="gbtn" title="Show / hide the level graph">▾ graph</button>
 <script>
 const SVG=__SVG__, NUDGE=__NUDGE__;
 const BG={good:"#2ea866",bad:"#e03b3b",off:"#3a3f47"};
@@ -5444,6 +5454,39 @@ async function poll(){
   document.getElementById("val").style.color="#8a9099";thumb("off");}
  setTimeout(poll,200);}
 poll();
+let gOpen=false;try{gOpen=localStorage.getItem("spl_graph")==="1"}catch(e){}
+function setG(on){gOpen=on;document.body.classList.toggle("g",on);
+ document.getElementById("gbtn").textContent=on?"▴ graph":"▾ graph";
+ try{localStorage.setItem("spl_graph",on?"1":"0")}catch(e){} if(on)hpoll();}
+document.getElementById("gbtn").onclick=()=>setG(!gOpen);
+function draw(h){const c=document.getElementById("cv"),dpr=window.devicePixelRatio||1;
+ const W=c.clientWidth,H=c.clientHeight;if(!W||!H)return;c.width=W*dpr;c.height=H*dpr;
+ const x=c.getContext("2d");x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,W,H);
+ const L=34,R=W-16,T=4,B=H-16,vals=h.pts.map(p=>p[1]).filter(v=>v!=null);
+ let lo=Math.min(h.warn,...h.bands.map(b=>b.lo),...(vals.length?vals:[h.warn]))-5,
+     hi=Math.max(h.alarm,...(vals.length?vals:[h.alarm]))+3;
+ lo=Math.floor(lo/10)*10;hi=Math.ceil(hi/10)*10;const span=Math.max(hi-lo,10);
+ const y=v=>B-(Math.min(Math.max(v,lo),hi)-lo)/span*(B-T),X=t=>R+t/h.secs*(R-L);
+ x.fillStyle="#1b1e23";x.fillRect(L,T,R-L,B-T);x.font="11px Helvetica,Arial";x.textBaseline="middle";
+ for(let v=lo;v<=hi;v+=10){x.strokeStyle="#2a2e35";x.beginPath();x.moveTo(L,y(v));x.lineTo(R,y(v));x.stroke();
+  x.fillStyle="#8a9099";x.textAlign="right";x.fillText(v,L-4,y(v));}
+ x.textAlign="center";x.textBaseline="top";
+ for(let m=0;m<=h.secs;m+=60)x.fillText(m?"-"+m/60+"m":"now",X(-m),B+2);
+ for(const b of h.bands){x.globalAlpha=.16;x.fillStyle=b.color;x.fillRect(L,y(b.hi),R-L,y(b.lo)-y(b.hi));
+  x.globalAlpha=.7;x.strokeStyle=b.color;x.setLineDash([4,3]);x.beginPath();
+  x.moveTo(L,y(b.hi));x.lineTo(R,y(b.hi));x.moveTo(L,y(b.lo));x.lineTo(R,y(b.lo));x.stroke();x.setLineDash([]);
+  x.globalAlpha=1;x.fillStyle=b.color;x.textAlign="left";x.textBaseline="middle";
+  x.fillText("🎯 "+b.name+" "+b.lo+"–"+b.hi,L+6,(y(b.hi)+y(b.lo))/2);}
+ x.strokeStyle="#e03b3b";x.setLineDash([5,4]);x.beginPath();x.moveTo(L,y(h.alarm));x.lineTo(R,y(h.alarm));x.stroke();
+ x.setLineDash([]);x.strokeStyle="#e8e8e8";x.lineWidth=1.5;x.beginPath();let pen=false;
+ for(const [t,v] of h.pts){if(v==null||t<-h.secs){pen=false;continue}
+  if(pen)x.lineTo(X(t),y(v));else{x.moveTo(X(t),y(v));pen=true}}
+ x.stroke();x.lineWidth=1;}
+let H0=null;window.addEventListener("resize",()=>{if(gOpen&&H0)draw(H0)});
+async function hpoll(){if(!gOpen)return;
+ try{const r=await fetch("/hist",{cache:"no-store"});H0=await r.json();draw(H0)}catch(e){}
+ clearTimeout(window._ht);window._ht=setTimeout(hpoll,1000);}
+setG(gOpen);
 </script></body></html>"""
 
 
@@ -5452,6 +5495,7 @@ class WebView:
     def __init__(self, port):
         self.state = {"value": None, "color": "#e8e8e8", "state": "off", "sub": "stopped"}
         self.api = {}
+        self.hist = {"secs": 300, "pts": [], "bands": [], "warn": 95, "alarm": 100}   # for the graph, ~1/s
         page = WEB_PAGE.replace("__SVG__", json.dumps(THUMB_SVG)).replace("__NUDGE__", json.dumps(THUMB_NUDGE)).encode()
         view = self
 
@@ -5461,6 +5505,8 @@ class WebView:
                     body, ctype = json.dumps(view.api).encode(), "application/json"
                 elif self.path.startswith("/api/level"):
                     body, ctype = str(view.api.get("level", "--.-")).encode(), "text/plain; charset=utf-8"
+                elif self.path.startswith("/hist"):
+                    body, ctype = json.dumps(view.hist).encode(), "application/json"
                 elif self.path.startswith("/data"):
                     body, ctype = json.dumps(view.state).encode(), "application/json"
                 else:
@@ -7634,6 +7680,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.meter.history.update(); self.meter.bar.update()
         self.update_target_note(force=True)
 
+    def web_history(self):
+        """The main meter's history strip as plain numbers for the web view's graph (≤ 600 points)."""
+        hs = self.meter.history
+        pts = list(hs.pts)
+        step = max(1, len(pts) // 600)
+        t_now = time.time()
+        out = [[round(t - t_now, 1), round(v, 1) if np.isfinite(v) else None] for t, v in pts[::step]]
+        bands = [dict(name=tg["name"], lo=tg["lo"], hi=tg["hi"], color=col) for tg, col in hs.extra]
+        if hs.target:
+            bands.append(dict(name=hs.target["name"], lo=hs.target["lo"], hi=hs.target["hi"], color=T["green"]))
+        return {"secs": hs.secs, "pts": out, "bands": bands, "warn": hs.warn, "alarm": hs.alarm}
+
     def target_reading(self):
         if self.cfg.get("target_src") == "live" and self.engine is not None and self.running():
             return self.engine.level(self.cfg["main_weight"], self.cfg["main_time"])
@@ -7723,6 +7781,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.mini is not None and self.mini.isVisible():
             self.mini.update_view(main, col, self.thumb.state, sub)
             self.mini.set_rec(bool(self.log_writer))
+        if self.web and now - getattr(self, "_web_hist_t", 0) >= 1.0:
+            self._web_hist_t = now
+            self.web.hist = self.web_history()
         if self.web:
             self.web.state = {"value": round(main, 1) if np.isfinite(main) else None,
                               "color": col, "state": self.thumb.state, "rec": bool(self.log_writer),
