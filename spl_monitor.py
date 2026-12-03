@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.3"
+APP_VERSION = "2.3.4"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -4081,7 +4081,10 @@ class MiniMeter(QtWidgets.QWidget):
 
     def closeEvent(self, e):
         e.ignore()
-        self.main.exit_mini()
+        if e.spontaneous():          # Quit (⌘Q) while in mini mode: quit the app, don't block it
+            self.main.close()
+        else:
+            self.main.exit_mini()
 
 
 _status_click = [None]
@@ -4118,7 +4121,7 @@ class MenuBarMeter:
         self.menu.addAction("Drop marker", lambda: main.add_marker())
         self.a_log = self.menu.addAction("Start logging", main.log_btn.click)
         self.menu.addSeparator()
-        self.menu.addAction("Quit", QtWidgets.QApplication.quit)
+        self.menu.addAction("Quit", main.close)
         self.menu.aboutToShow.connect(self.fill_menu)
         self._last = ("", "")
         if _NSStatusTarget is not None:
@@ -7781,7 +7784,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.web:
             self.web.stop()
         if self.mini:
-            self.mini.deleteLater()
+            self.mini.hide()
         if self.menubar_meter:
             self.menubar_meter.remove()
         if self.log_file:
@@ -7791,6 +7794,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cfg["dock_state"] = base64.b64encode(bytes(self.saveState())).decode()
             self.save_cfg()
         super().closeEvent(ev)
+        # Everything is stopped and saved: leave now. Letting Qt/macOS tear the app down (quit() ->
+        # NSApplication terminate: -> exit()) ran deleteLater'd widgets after Qt's thread storage was
+        # gone and crashed on quit in 2.3.3. (Only in the real app: tests build windows and carry on.)
+        if EXIT_ON_CLOSE:
+            hard_exit(0)
         QtWidgets.QApplication.quit()
 
 
@@ -8148,6 +8156,20 @@ def install_crash_log():
     sys.excepthook = hook
 
 
+EXIT_ON_CLOSE = False     # set by main(): closing the main window ends the process
+
+
+def hard_exit(code=0):
+    """Leave the process right away (after the caller has stopped audio and saved everything)."""
+    for f in (sys.stdout, sys.stderr, _crash_fh):
+        try:
+            if f:
+                f.flush()
+        except Exception:
+            pass
+    os._exit(code)
+
+
 def smoke_test(secs=6.0):
     """Build check: open the real main window, let timers run for a few seconds, close it.
     Exit code 0 = the app launches; anything else = it would crash on the user's machine."""
@@ -8161,12 +8183,13 @@ def smoke_test(secs=6.0):
     app = QtWidgets.QApplication.instance()
 
     def done():
-        try:
-            HOST.close()
-        except Exception as e:
-            errors.append(repr(e))
-        print("SMOKE TEST " + ("FAILED: " + ", ".join(errors) if errors else "OK"), flush=True)
-        os._exit(1 if errors else 0)
+        if errors:
+            print("SMOKE TEST FAILED: " + ", ".join(errors), flush=True)
+            os._exit(1)
+        print("SMOKE TEST OK, quitting the normal way", flush=True)
+        HOST.close()                     # the real quit path: saves settings, then exits with code 0
+        print("SMOKE TEST FAILED: closing the window did not quit the app", flush=True)
+        os._exit(2)
     QtCore.QTimer.singleShot(int(secs * 1000), done)
     return app
 
@@ -8174,6 +8197,8 @@ def smoke_test(secs=6.0):
 def main():
     if "--check-https" in sys.argv:
         sys.exit(check_https())
+    global EXIT_ON_CLOSE
+    EXIT_ON_CLOSE = True
     install_crash_log()
     launch_guard_begin()
     if LAST_LAUNCH_CRASHED and _crash_fh:
