@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.6"
+APP_VERSION = "2.3.7"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -2365,7 +2365,7 @@ class RtaWidget(QtWidgets.QWidget):
         n = len(self.levels)
         if not n:
             p.setPen(QtGui.QColor(T["dim"]))
-            p.drawText(r, QtCore.Qt.AlignCenter, "Press Start to see the spectrum")
+            p.drawText(r, QtCore.Qt.AlignCenter, "Turn the meter ON to see the spectrum")
             return
         bw = r.width() / n
         g = QtGui.QLinearGradient(0, r.bottom(), 0, r.top())
@@ -3152,22 +3152,6 @@ class DosePanel(QtWidgets.QWidget):
 
 
 class SessionPanel(QtWidgets.QWidget):
-    def _stop_start(self):
-        """■ Stop session: end logging (log CSV, report / auto-save written as with the Log button).
-        The meter keeps running."""
-        if self.main.log_writer:
-            self.main.log_btn.click()
-        self._sync_stop()
-
-    def _sync_stop(self):
-        on = bool(self.main.log_writer)
-        if on == self._run_state:
-            return
-        self._run_state = on
-        self.stop_btn.setEnabled(on)
-        self.stop_btn.setToolTip("Stop this session's logging and save it (the meter keeps running)" if on
-                                 else "Nothing is logging right now (start with Log)")
-
     def __init__(self, main):
         super().__init__()
         self.main = main
@@ -3182,10 +3166,6 @@ class SessionPanel(QtWidgets.QWidget):
         self.view.currentTextChanged.connect(self._view)
         mk = QtWidgets.QPushButton("◆ Marker"); mk.setToolTip("Drop a marker (shortcut M)")
         mk.clicked.connect(lambda: main.add_marker())
-        self.stop_btn = QtWidgets.QPushButton("■ Stop session")
-        self.stop_btn.clicked.connect(self._stop_start)
-        self._run_state = None
-        t = QtCore.QTimer(self); t.timeout.connect(self._sync_stop); t.start(500)
         self.graph = SessionGraph(main)
         self.graph.viewChanged.connect(self.sync_scroll)
         new = QtWidgets.QPushButton("New session"); new.clicked.connect(lambda: main.new_session())
@@ -3202,7 +3182,8 @@ class SessionPanel(QtWidgets.QWidget):
         zin.clicked.connect(lambda: self.graph.zoom(0.5))
         zout.clicked.connect(lambda: self.graph.zoom(2.0))
         self.live.clicked.connect(lambda: self.graph.reset_view())
-        v.addWidget(flow_row(self.info, self.view, zin, zout, self.live, self.stop_btn, mk, new, ecsv, epdf, sch))
+        v.addWidget(flow_row(self.info, self.view, zin, zout, self.live, main.log_btn, mk, new,
+                             ecsv, epdf, sch))
         meta = QtWidgets.QHBoxLayout()
         self.venue = QtWidgets.QLineEdit(c["venue"]); self.venue.setPlaceholderText("Date / Service")
         self.venue.setToolTip("Name for this session: goes on the PDF report")
@@ -3471,7 +3452,7 @@ class CalWizard(QtWidgets.QDialog):
         self.c_stab.setAlignment(QtCore.Qt.AlignCenter)
         lay.addWidget(self.c_live); lay.addWidget(self.c_stab)
         row = QtWidgets.QHBoxLayout()
-        self.c_start = QtWidgets.QPushButton("Start meter"); self.c_start.clicked.connect(self.main.run_btn.click)
+        self.c_start = QtWidgets.QPushButton("Turn meter ON"); self.c_start.clicked.connect(self.main.run_btn.click)
         self.c_meas = QtWidgets.QPushButton("Measure (5 s)"); self.c_meas.clicked.connect(self.measure)
         self.c_prog = QtWidgets.QProgressBar(); self.c_prog.setRange(0, 100); self.c_prog.setValue(0)
         row.addWidget(self.c_start); row.addWidget(self.c_meas); row.addWidget(self.c_prog, 1)
@@ -3600,7 +3581,7 @@ class CalWizard(QtWidgets.QDialog):
         self.r_live.setStyleSheet(f"font-size:30pt; font-weight:700; {MONO}")
         lay.addWidget(self.r_live)
         row = QtWidgets.QHBoxLayout()
-        self.r_start = QtWidgets.QPushButton("Start meter"); self.r_start.clicked.connect(self.main.run_btn.click)
+        self.r_start = QtWidgets.QPushButton("Turn meter ON"); self.r_start.clicked.connect(self.main.run_btn.click)
         self.r_meas = QtWidgets.QPushButton("Measure (10 s)"); self.r_meas.clicked.connect(self.measure_ref)
         self.r_prog = QtWidgets.QProgressBar(); self.r_prog.setRange(0, 100); self.r_prog.setValue(0)
         row.addWidget(self.r_start); row.addWidget(self.r_meas); row.addWidget(self.r_prog, 1)
@@ -3739,7 +3720,7 @@ class CalWizard(QtWidgets.QDialog):
         self.r_meas.setEnabled(running and not (e and e.cal_target))
         if not running:
             self.c_live.setText("--.- dB")
-            self.c_stab.setText("Meter is stopped: press Start meter")
+            self.c_stab.setText("Meter is OFF: press Turn meter ON")
             return
         lz = e.level("Z", "F")
         self.readings.append(lz)
@@ -4130,7 +4111,7 @@ class MenuBarMeter:
         self.menu.addSeparator()
         self.menu.addAction("Show ServiceSPL", main.exit_mini)
         self.menu.addAction("Mini meter", main.enter_mini)
-        self.a_run = self.menu.addAction("Start", main.run_btn.click)
+        self.a_run = self.menu.addAction("Meter ON", main.run_btn.click)
         self.menu.addAction("Drop marker", lambda: main.add_marker())
         self.a_log = self.menu.addAction("Start logging", main.log_btn.click)
         self.menu.addSeparator()
@@ -4162,7 +4143,7 @@ class MenuBarMeter:
     def fill_menu(self):
         m = self.main
         e = m.engine
-        self.a_run.setText("Stop" if m.running() else "Start")
+        self.a_run.setText("Meter OFF" if m.running() else "Meter ON")
         self.a_log.setText("Stop logging" if m.log_writer else "Start logging")
         vals = ["Not running", "", "", ""]
         if e is not None and m.running():
@@ -4892,7 +4873,7 @@ GUIDE_PAGES = [
     ("Welcome", """<h2>Welcome to ServiceSPL</h2>
 <p>This guide walks you through setting up and using the meter. Pick a topic on the left, or press <b>Next</b>.</p>
 <ol><li><b>Pick your mic</b> in Settings → Input (a UMIK or other USB measurement mic is picked automatically).</li>
-<li>Press <b>▶ Start</b>. The big number is the live level; the strip under it is the last few minutes.</li>
+<li>Press <b>OFF</b> to turn the meter <b>ON</b>. The big number is the live level; the strip under it is the last few minutes.</li>
 <li><b>Calibrate</b> once per mic (next page), so the numbers are real dB SPL.</li>
 <li>Set <b>Red at</b> to your house limit. Everything turns yellow 5 dB before that and red at it.</li></ol>
 <p>Panels around the meter (RTA, spectrogram, dosimeter, session, Planning Center) can be dragged, stacked or
@@ -4966,7 +4947,7 @@ page/row/column, e.g. <code>1/0/0</code>, and pick <b>Paint button(s)</b>:
 and the 3 to its right for <code>8</code> · <code>7</code> · <code>.3</code> · <code>dBA</code>. Set those keys' text
 size to Auto.</li></ul>
 <h3>6 · Test it without a Stream Deck</h3>
-<p>Press <b>▶ Start</b> in ServiceSPL, then open Companion's <b>Emulator</b> (from the admin page). Your button should
+<p>Turn the meter <b>ON</b> in ServiceSPL, then open Companion's <b>Emulator</b> (from the admin page). Your button should
 show the level and change colour live. The custom variables page also shows the values updating.</p>
 <h3>Good to know</h3>
 <ul><li>The port in ServiceSPL and Companion's OSC listener port must match.</li>
@@ -6398,7 +6379,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ch = QtWidgets.QComboBox(); self.ch.setMinimumWidth(80)
         self.dev.currentIndexChanged.connect(self.fill_channels)
         self.dev.currentIndexChanged.connect(self.auto_profile)
-        self.run_btn = QtWidgets.QPushButton("▶  Start"); self.run_btn.setCheckable(True)
+        self.run_btn = QtWidgets.QPushButton("OFF"); self.run_btn.setCheckable(True)
+        self.run_btn.setToolTip("The meter is OFF: click to turn it ON")
         self.run_btn.clicked.connect(self.toggle_run)
         self.prof_cb = QtWidgets.QComboBox(); self.prof_cb.setMinimumWidth(110)
         self.prof_cb.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -6434,7 +6416,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # input device, channel and mic profile live in Settings → Input (kept here, hidden, as the source of truth)
         for w in (self.dev, self.ch, self.prof_cb):
             w.setParent(self); w.hide()
-        for key, w in (("start", self.run_btn), ("reset", rst), ("log", self.log_btn)):   # Marker: Session panel
+        for key, w in (("start", self.run_btn), ("reset", rst)):   # Log + Marker: Session panel
             self.top_bar.add(key, w)
         self.top_bar.divider("div_top1")
         self.top_bar.add("red_at", red)
@@ -6612,7 +6594,7 @@ class MainWindow(QtWidgets.QMainWindow):
         vm.addAction("Quarter-screen size", self.quarter_size)
         vm.addAction("Fit to screen", lambda: (self.resize(10_000, 10_000), self.fit_to_screen()))
         tm = mb.addMenu("&Tools")
-        tm.addAction("Start / stop meter", lambda: self.run_btn.click(), QtGui.QKeySequence("Ctrl+R"))
+        tm.addAction("Meter ON / OFF", lambda: self.run_btn.click(), QtGui.QKeySequence("Ctrl+R"))
         tm.addAction("Log on / off", lambda: self.log_btn.click(), QtGui.QKeySequence("Ctrl+L"))
         tm.addSeparator()
         tm.addAction("Calibration wizard…", self.calibrate)
@@ -6816,7 +6798,7 @@ class MainWindow(QtWidgets.QMainWindow):
         super().showEvent(ev)
 
     SHORTCUTS = [
-        ("Meter", [("Ctrl+R", "Start / stop the meter"), ("Ctrl+L", "Logging on / off"),
+        ("Meter", [("Ctrl+R", "Meter ON / OFF"), ("Ctrl+L", "Logging on / off"),
                    ("Ctrl+Shift+R", "Reset Leq / Max / Peak / Ln")]),
         ("Session", [("M", "Drop a marker"), ("Shift+M", "Marker with a note"), ("T", "Next level target"),
                      ("Ctrl+E", "Export session CSV"), ("Ctrl+P", "PDF report")]),
@@ -7072,13 +7054,15 @@ class MainWindow(QtWidgets.QMainWindow):
         if on:
             try:
                 self.start()
-                self.run_btn.setText("■  Stop")
+                self.run_btn.setText("ON")
+                self.run_btn.setToolTip("The meter is ON: click to turn it OFF")
             except Exception as e:
                 self.run_btn.setChecked(False)
                 message(self, "error", APP_NAME, f"Could not open input:\n{e}")
         else:
             self.stop()
-            self.run_btn.setText("▶  Start")
+            self.run_btn.setText("OFF")
+            self.run_btn.setToolTip("The meter is OFF: click to turn it ON")
             self.thumb.setState("off")
             if self.mini:
                 self.mini.update_view(None, T["fg"], "off", "stopped")
