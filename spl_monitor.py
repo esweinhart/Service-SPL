@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.3.3"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -5508,7 +5508,11 @@ class SettingsDialog(QtWidgets.QDialog):
                                                               lo=75.0, hi=85.0), edit=True))
         rem = QtWidgets.QPushButton("− Remove")
         rem.clicked.connect(self._remove_target_row)
-        tb_.addWidget(add); tb_.addWidget(rem); tb_.addStretch()
+        dflt = QtWidgets.QPushButton("Restore Worship + Speaking")
+        dflt.setToolTip("Adds the built-in Worship 80–90 dB and Speaking 65–70 dB ranges back "
+                        "(any that are missing; your own targets stay)")
+        dflt.clicked.connect(self._restore_default_targets)
+        tb_.addWidget(add); tb_.addWidget(rem); tb_.addStretch(); tb_.addWidget(dflt)
         tv.addLayout(tb_)
         tf = QtWidgets.QFormLayout()
         self.tg_src = QtWidgets.QComboBox()
@@ -5604,6 +5608,13 @@ class SettingsDialog(QtWidgets.QDialog):
         if edit:
             self.tg_table.setCurrentCell(r, 0)
             self.tg_table.editItem(self.tg_table.item(r, 0))
+
+    def _restore_default_targets(self):
+        names = {(self.tg_table.item(r, 0).text().strip() if self.tg_table.item(r, 0) else "").lower()
+                 for r in range(self.tg_table.rowCount())}
+        for tg in DEFAULTS["targets"]:
+            if tg["name"].lower() not in names:
+                self._add_target_row(dict(tg))
 
     def _remove_target_row(self):
         r = self.tg_table.currentRow()
