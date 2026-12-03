@@ -7796,8 +7796,10 @@ class MainWindow(QtWidgets.QMainWindow):
         super().closeEvent(ev)
         # Everything is stopped and saved: leave now. Letting Qt/macOS tear the app down (quit() ->
         # NSApplication terminate: -> exit()) ran deleteLater'd widgets after Qt's thread storage was
-        # gone and crashed on quit in 2.3.3.
-        hard_exit(0)
+        # gone and crashed on quit in 2.3.3. (Only in the real app: tests build windows and carry on.)
+        if EXIT_ON_CLOSE:
+            hard_exit(0)
+        QtWidgets.QApplication.quit()
 
 
 # App icon (256 px PNG, waveform + level meter). Source art: assets/make_icon.py.
@@ -8154,6 +8156,9 @@ def install_crash_log():
     sys.excepthook = hook
 
 
+EXIT_ON_CLOSE = False     # set by main(): closing the main window ends the process
+
+
 def hard_exit(code=0):
     """Leave the process right away (after the caller has stopped audio and saved everything)."""
     for f in (sys.stdout, sys.stderr, _crash_fh):
@@ -8192,6 +8197,8 @@ def smoke_test(secs=6.0):
 def main():
     if "--check-https" in sys.argv:
         sys.exit(check_https())
+    global EXIT_ON_CLOSE
+    EXIT_ON_CLOSE = True
     install_crash_log()
     launch_guard_begin()
     if LAST_LAUNCH_CRASHED and _crash_fh:
