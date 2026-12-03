@@ -3140,26 +3140,20 @@ class DosePanel(QtWidgets.QWidget):
 
 class SessionPanel(QtWidgets.QWidget):
     def _stop_start(self):
-        """■ Stop: stop logging (files are saved, as with the Log button) and the meter. ▶ Start: start the meter."""
-        m = self.main
-        if m.running() or m.log_writer:
-            if m.log_writer:
-                m.log_btn.click()
-            if m.running():
-                m.run_btn.click()
-        else:
-            m.run_btn.click()
+        """■ Stop session: end logging (log CSV, report / auto-save written as with the Log button).
+        The meter keeps running."""
+        if self.main.log_writer:
+            self.main.log_btn.click()
         self._sync_stop()
 
     def _sync_stop(self):
-        m = self.main
-        busy = bool(m.running() or m.log_writer)
-        if busy == self._run_state:
+        on = bool(self.main.log_writer)
+        if on == self._run_state:
             return
-        self._run_state = busy
-        self.stop_btn.setText("■ Stop" if busy else "▶ Start")
-        self.stop_btn.setToolTip("Stop the meter and logging (the log and report are saved as usual)" if busy
-                                 else "Start the meter")
+        self._run_state = on
+        self.stop_btn.setEnabled(on)
+        self.stop_btn.setToolTip("Stop this session's logging and save it (the meter keeps running)" if on
+                                 else "Nothing is logging right now (start with Log)")
 
     def __init__(self, main):
         super().__init__()
@@ -3175,7 +3169,7 @@ class SessionPanel(QtWidgets.QWidget):
         self.view.currentTextChanged.connect(self._view)
         mk = QtWidgets.QPushButton("◆ Marker"); mk.setToolTip("Drop a marker (shortcut M)")
         mk.clicked.connect(lambda: main.add_marker())
-        self.stop_btn = QtWidgets.QPushButton("■ Stop")
+        self.stop_btn = QtWidgets.QPushButton("■ Stop session")
         self.stop_btn.clicked.connect(self._stop_start)
         self._run_state = None
         t = QtCore.QTimer(self); t.timeout.connect(self._sync_stop); t.start(500)
