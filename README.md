@@ -164,6 +164,8 @@ meter). Defaults: **Worship 80–90 dB** and **Speaking 65–70 dB**. The active
 The note is judged on **LAeq 1 min** by default so it doesn't flicker; switch to the live meter in
 **Settings → Targets**, where you can also rename, add, remove and change the ranges.
 
+**Show several ranges at once:** Settings → Targets → tick **Show** on any range (or click **Show all**). Ticked ranges stay on the meter's history and bar, each in its own colour; the active 🎯 target is still the green one that the "in range" note follows. **Restore Worship + Speaking** puts the built-in ranges back if you deleted them.
+
 ### Standards
 - A and C weighting: IEC 61672-1 Class 1 tolerance (checked automatically at 44.1, 48 and 96 kHz, see `tests/`).
 - Fast 125 ms / Slow 1 s exponential time weighting, checked with the IEC tone-burst and decay-rate tests.
@@ -291,6 +293,8 @@ the NDI graphic (top-right).
 The menu bar shows `● 87.3` with the dot in green / yellow / red. Click it for Leq, peak, dose and quick controls
 (start/stop, marker, logging, mini meter). Turn it off in Settings → Display.
 **Mini ⤡** shrinks to a small box with the thumb and the number. 📌 keeps it on top, ⤢ or double-click goes back.
+
+**Mini meter graph:** click **▾** on the mini meter (or right-click → Level graph) to fold open the level history graph, **▴** to close it. It remembers how you left it.
 
 ### Bitfocus Companion (Stream Deck)
 Also in the app: **Help → Guide → Stream Deck (Companion)**.
