@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.5"
+APP_VERSION = "2.3.6"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -1886,6 +1886,19 @@ class LevelBar(QtWidgets.QWidget):
             p.drawText(QtCore.QRectF(xx - 20, r.bottom() + 2, 40, 14), QtCore.Qt.AlignCenter, str(v))
 
 
+GRAPH_FLOOR = 20     # dB: level graphs never scale below this (quiet rooms sit at 25-35 dBA)
+
+
+def robust_low(vals):
+    """Lowest level worth scaling a graph to: ignores the odd dropout / start-up sample far below the rest
+    (one silent buffer when the input opens used to pull the axis down to -80 dB)."""
+    a = np.asarray(vals, dtype=float)
+    a = a[np.isfinite(a)]
+    if not len(a):
+        return 40.0
+    return float(np.percentile(a, 2)) if len(a) >= 20 else float(a.min())
+
+
 class HistoryStrip(QtWidgets.QWidget):
     """Scrolling level history (default 5 minutes) under the big number."""
     def __init__(self, secs=300):
@@ -1924,10 +1937,10 @@ class HistoryStrip(QtWidgets.QWidget):
         p.fillRect(r, QtGui.QColor(T["track"]))
         vals = [v for _, v in self.pts if np.isfinite(v)]
         if vals:   # auto-range in 10 dB steps, always showing the red line (and the target band)
-            lo = min([min(vals), self.warn] + [tg["lo"] for tg in ([self.target] if self.target else [])
+            lo = min([robust_low(vals), self.warn] + [tg["lo"] for tg in ([self.target] if self.target else [])
                                                + [t for t, _ in self.extra]]) - 5
             hi = max(max(vals), self.alarm) + 3
-            self.lo, self.hi = 10 * math.floor(lo / 10), 10 * math.ceil(hi / 10)
+            self.lo, self.hi = max(GRAPH_FLOOR, 10 * math.floor(lo / 10)), 10 * math.ceil(hi / 10)
         span = max(self.hi - self.lo, 10)
         y = lambda v: r.bottom() - (min(max(v, self.lo), self.hi) - self.lo) / span * r.height()
         now = time.time()
@@ -2341,7 +2354,7 @@ class RtaWidget(QtWidgets.QWidget):
         if len(self.levels):
             hi = max(np.nanmax(self.levels) + 10, 60)
             self.hi = 10 * math.ceil(hi / 10)
-            self.lo = self.hi - 90
+            self.lo = max(self.hi - 90, 0)       # 0 dB SPL (threshold of hearing) is the floor
         span = self.hi - self.lo
         y = lambda v: r.bottom() - (min(max(v, self.lo), self.hi) - self.lo) / span * r.height()
         for v in range(int(self.lo), int(self.hi) + 1, 10):
@@ -2530,7 +2543,7 @@ def paint_session_graph(p, r, sess, window, alarm, warn, small_font=8, highlight
     fin = la[np.isfinite(la)]
     spans = [(max(a, t0), min(b, t1 + 1), tg) for a, b, tg in sess.target_spans(t1 + 1) if b > t0 and a <= t1]
     tlo = min([tg["lo"] for _, _, tg in spans] or [warn])
-    lo = 10 * math.floor((min(fin.min() if len(fin) else 40, warn, tlo) - 5) / 10)
+    lo = max(GRAPH_FLOOR, 10 * math.floor((min(robust_low(fin) if len(fin) else 40, warn, tlo) - 5) / 10))
     hi = 10 * math.ceil((max(fin.max() if len(fin) else 100, alarm) + 3) / 10)
     span = max(t1 - t0, 1)
     fm = QtGui.QFontMetricsF(p.font(), p.device())
@@ -5463,9 +5476,10 @@ function draw(h){const c=document.getElementById("cv"),dpr=window.devicePixelRat
  const W=c.clientWidth,H=c.clientHeight;if(!W||!H)return;c.width=W*dpr;c.height=H*dpr;
  const x=c.getContext("2d");x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,W,H);
  const L=34,R=W-16,T=4,B=H-16,vals=h.pts.map(p=>p[1]).filter(v=>v!=null);
- let lo=Math.min(h.warn,...h.bands.map(b=>b.lo),...(vals.length?vals:[h.warn]))-5,
+ const sv=[...vals].sort((a,b)=>a-b),low=sv.length>=20?sv[Math.floor(sv.length*.02)]:(sv.length?sv[0]:h.warn);
+ let lo=Math.min(h.warn,...h.bands.map(b=>b.lo),low)-5,
      hi=Math.max(h.alarm,...(vals.length?vals:[h.alarm]))+3;
- lo=Math.floor(lo/10)*10;hi=Math.ceil(hi/10)*10;const span=Math.max(hi-lo,10);
+ lo=Math.max(20,Math.floor(lo/10)*10);hi=Math.ceil(hi/10)*10;const span=Math.max(hi-lo,10);
  const y=v=>B-(Math.min(Math.max(v,lo),hi)-lo)/span*(B-T),X=t=>R+t/h.secs*(R-L);
  x.fillStyle="#1b1e23";x.fillRect(L,T,R-L,B-T);x.font="11px Helvetica,Arial";x.textBaseline="middle";
  for(let v=lo;v<=hi;v+=10){x.strokeStyle="#2a2e35";x.beginPath();x.moveTo(L,y(v));x.lineTo(R,y(v));x.stroke();
