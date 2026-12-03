@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.3.3"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -60,7 +60,7 @@ DEFAULTS = dict(
     autosave_dir="", autosave_reports=True, schedule=[],
     pink_source="app", pink_target=85.0,
     pco_app_id="", pco_target=95.0, pco_service_type=None, pco_note=False,
-    win_geom=None, dock_state=None, bar_order={}, popups={}, vu_skin=False, compact="auto",
+    win_geom=None, dock_state=None, bar_order={}, popups={}, vu_skin=False, compact="auto", mini_graph=False,
     # level targets (shown as a band + "in range" note on the meter, mini meter and session graph)
     targets=[dict(name="Worship", lo=80.0, hi=90.0), dict(name="Speaking", lo=65.0, hi=70.0)],
     target="Worship", target_src="leq1m",
@@ -1816,9 +1816,14 @@ class Tile(QtWidgets.QFrame):
             self._update_info(title)
 
 
-def paint_target_band(p, rect, tg, label=True):
-    """Soft green stripe + dashed edges for a level target (rect = the band's area in widget coordinates)."""
-    c = QtGui.QColor(T["green"]); c.setAlpha(40)
+# colours for the extra ranges you tick "Show" on (the active target is always green)
+TARGET_EXTRA_COLORS = ["#4f8ff7", "#b07cf0", "#f0a04b", "#3fc1c9", "#e86fa8"]
+
+
+def paint_target_band(p, rect, tg, label=True, color=None, fill_alpha=40):
+    """Soft stripe + dashed edges for a level target (rect = the band's area in widget coordinates).
+    Green for the active target; extra 'shown' ranges pass their own colour."""
+    c = QtGui.QColor(color or T["green"]); c.setAlpha(fill_alpha)
     p.fillRect(rect, c)
     c.setAlpha(170)
     p.setPen(QtGui.QPen(c, 1, QtCore.Qt.DashLine))
@@ -1841,6 +1846,7 @@ class LevelBar(QtWidgets.QWidget):
         self.peak_t = 0
         self.warn, self.alarm = 95, 100
         self.target = None
+        self.extra = []          # other ranges ticked "Show" in Settings → Targets: [(target, colour)]
         self.setMinimumHeight(40)
 
     def setLevel(self, v):
@@ -1863,6 +1869,9 @@ class LevelBar(QtWidgets.QWidget):
                          (max(fa - 1e-3, fw), T["yellow"]), (fa, T["red"]), (1, T["red"])):
             g.setColorAt(pos, QtGui.QColor(col))
         p.fillRect(QtCore.QRectF(r.left(), r.top(), x(self.level) - r.left(), r.height()), g)
+        for tg, col in self.extra:
+            paint_target_band(p, QtCore.QRectF(QtCore.QPointF(x(tg["lo"]), r.top()),
+                                               QtCore.QPointF(x(tg["hi"]), r.bottom())), tg, False, col, 28)
         if self.target:
             tr = QtCore.QRectF(QtCore.QPointF(x(self.target["lo"]), r.top()),
                                QtCore.QPointF(x(self.target["hi"]), r.bottom()))
@@ -1886,6 +1895,7 @@ class HistoryStrip(QtWidgets.QWidget):
         self.warn, self.alarm = 95, 100
         self.lo, self.hi = 40, 120
         self.target = None
+        self.extra = []          # other ranges ticked "Show" in Settings → Targets: [(target, colour)]
         self.leq_pts = collections.deque()
         self._last = 0
         self.setMinimumHeight(50)
@@ -1914,7 +1924,8 @@ class HistoryStrip(QtWidgets.QWidget):
         p.fillRect(r, QtGui.QColor(T["track"]))
         vals = [v for _, v in self.pts if np.isfinite(v)]
         if vals:   # auto-range in 10 dB steps, always showing the red line (and the target band)
-            lo = min(min(vals), self.warn, self.target["lo"] if self.target else 999) - 5
+            lo = min([min(vals), self.warn] + [tg["lo"] for tg in ([self.target] if self.target else [])
+                                               + [t for t, _ in self.extra]]) - 5
             hi = max(max(vals), self.alarm) + 3
             self.lo, self.hi = 10 * math.floor(lo / 10), 10 * math.ceil(hi / 10)
         span = max(self.hi - self.lo, 10)
@@ -1931,6 +1942,9 @@ class HistoryStrip(QtWidgets.QWidget):
             xx = r.right() - m / self.secs * r.width()
             p.drawText(QtCore.QRectF(xx - 25, r.bottom() + 1, 50, 14), QtCore.Qt.AlignCenter,
                        "now" if m == 0 else f"-{m // 60}m")
+        for tg, col in self.extra:
+            paint_target_band(p, QtCore.QRectF(QtCore.QPointF(r.left(), y(tg["hi"])),
+                                               QtCore.QPointF(r.right(), y(tg["lo"]))), tg, True, col, 28)
         if self.target:
             paint_target_band(p, QtCore.QRectF(QtCore.QPointF(r.left(), y(self.target["hi"])),
                                                QtCore.QPointF(r.right(), y(self.target["lo"]))), self.target)
@@ -3125,6 +3139,22 @@ class DosePanel(QtWidgets.QWidget):
 
 
 class SessionPanel(QtWidgets.QWidget):
+    def _stop_start(self):
+        """■ Stop session: end logging (log CSV, report / auto-save written as with the Log button).
+        The meter keeps running."""
+        if self.main.log_writer:
+            self.main.log_btn.click()
+        self._sync_stop()
+
+    def _sync_stop(self):
+        on = bool(self.main.log_writer)
+        if on == self._run_state:
+            return
+        self._run_state = on
+        self.stop_btn.setEnabled(on)
+        self.stop_btn.setToolTip("Stop this session's logging and save it (the meter keeps running)" if on
+                                 else "Nothing is logging right now (start with Log)")
+
     def __init__(self, main):
         super().__init__()
         self.main = main
@@ -3139,6 +3169,10 @@ class SessionPanel(QtWidgets.QWidget):
         self.view.currentTextChanged.connect(self._view)
         mk = QtWidgets.QPushButton("◆ Marker"); mk.setToolTip("Drop a marker (shortcut M)")
         mk.clicked.connect(lambda: main.add_marker())
+        self.stop_btn = QtWidgets.QPushButton("■ Stop session")
+        self.stop_btn.clicked.connect(self._stop_start)
+        self._run_state = None
+        t = QtCore.QTimer(self); t.timeout.connect(self._sync_stop); t.start(500)
         self.graph = SessionGraph(main)
         self.graph.viewChanged.connect(self.sync_scroll)
         new = QtWidgets.QPushButton("New session"); new.clicked.connect(lambda: main.new_session())
@@ -3155,7 +3189,7 @@ class SessionPanel(QtWidgets.QWidget):
         zin.clicked.connect(lambda: self.graph.zoom(0.5))
         zout.clicked.connect(lambda: self.graph.zoom(2.0))
         self.live.clicked.connect(lambda: self.graph.reset_view())
-        v.addWidget(flow_row(self.info, self.view, zin, zout, self.live, mk, new, ecsv, epdf, sch))
+        v.addWidget(flow_row(self.info, self.view, zin, zout, self.live, self.stop_btn, mk, new, ecsv, epdf, sch))
         meta = QtWidgets.QHBoxLayout()
         self.venue = QtWidgets.QLineEdit(c["venue"]); self.venue.setPlaceholderText("Date / Service")
         self.venue.setToolTip("Name for this session: goes on the PDF report")
@@ -3908,8 +3942,10 @@ class MiniMeter(QtWidgets.QWidget):
         self.setWindowTitle(APP_NAME)
         self.setObjectName("mini")
         self.setAttribute(QtCore.Qt.WA_StyledBackground)
-        h = QtWidgets.QHBoxLayout(self)
-        h.setContentsMargins(8, 6, 4, 6)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(8, 6, 4, 6); outer.setSpacing(4)
+        h = QtWidgets.QHBoxLayout(); h.setContentsMargins(0, 0, 0, 0)
+        outer.addLayout(h)
         self.thumb = Thumb(64)
         tcol = QtWidgets.QVBoxLayout(); tcol.setSpacing(2); tcol.setContentsMargins(0, 0, 0, 0)
         tcol.addWidget(self.thumb, 0, QtCore.Qt.AlignHCenter)
@@ -3938,11 +3974,23 @@ class MiniMeter(QtWidgets.QWidget):
         self.rec.hide()
         self.rec.setAlignment(QtCore.Qt.AlignCenter)
         self.rec_slot.addWidget(self.rec, 0, QtCore.Qt.AlignHCenter)
-        btns.addWidget(self.pin); btns.addWidget(big); btns.addStretch()
+        self.graph_btn = QtWidgets.QToolButton(); self.graph_btn.setCheckable(True)
+        self.graph_btn.setToolTip("Open / close the level graph")
+        self.graph_btn.toggled.connect(self.set_graph)
+        btns.addWidget(self.pin); btns.addWidget(big); btns.addWidget(self.graph_btn); btns.addStretch()
         h.addLayout(btns)
+        # the same scrolling history as the main meter (shares its data), folded away until you open it
+        self.graph = HistoryStrip()
+        hs = main.meter.history
+        self.graph.pts, self.graph.leq_pts = hs.pts, hs.leq_pts
+        self.graph.setMinimumHeight(0)
+        self.graph.hide()
+        outer.addWidget(self.graph, 1)
         self.setFixedSize(290, 84)
         self._drag = None
         self.refresh_theme()
+        self.graph_btn.setChecked(bool(main.cfg.get("mini_graph")))
+        self.set_graph(self.graph_btn.isChecked())
         self.set_on_top(self.pin.isChecked(), show=False)
 
     def refresh_theme(self):
@@ -3951,10 +3999,34 @@ class MiniMeter(QtWidgets.QWidget):
                            f"QToolButton:checked, QToolButton:hover {{ color:{T['fg']}; }}")
         self.sub.setStyleSheet(f"color:{T['dim']}; font-size:8pt; background:transparent;")
 
+    GRAPH_H = 120
+
+    def fit(self):
+        top = 100 if (self.tgt.isVisible() or self.rec.isVisible()) else 84
+        open_ = self.graph_btn.isChecked()
+        self.setFixedSize(290 if not open_ else 340, top + (self.GRAPH_H + 4 if open_ else 0))
+
+    def set_graph(self, on):
+        self.graph_btn.setText("▴" if on else "▾")
+        self.graph.setVisible(on)
+        self.sync_graph()
+        self.fit()
+        if self.main.cfg.get("mini_graph") != on:
+            self.main.cfg["mini_graph"] = on
+            self.main.save_cfg()
+
+    def sync_graph(self):
+        """Copy the main history's settings (red line, history length, target bands) and repaint."""
+        if not self.graph.isVisible():
+            return
+        hs, g = self.main.meter.history, self.graph
+        g.secs, g.warn, g.alarm, g.target, g.extra = hs.secs, hs.warn, hs.alarm, hs.target, hs.extra
+        g.update()
+
     def set_target_note(self, text, color):
         if bool(text) != self.tgt.isVisible():
             self.tgt.setVisible(bool(text))
-            self.setFixedSize(290, 100 if text or self.rec.isVisible() else 84)
+            self.fit()
         self.tgt.setText(text)
         self.tgt.setStyleSheet(f"color:{color}; font-size:9pt; font-weight:600; background:transparent;")
 
@@ -3966,6 +4038,8 @@ class MiniMeter(QtWidgets.QWidget):
             a = m.addAction(target_label(tg), lambda n=name: self.main.set_target(n))
             a.setCheckable(True); a.setChecked(name == cur)
         m.addSeparator()
+        g = m.addAction("Level graph", self.graph_btn.toggle); g.setCheckable(True)
+        g.setChecked(self.graph_btn.isChecked())
         m.addAction("Drop marker", lambda: self.main.add_marker())
         m.addAction("Back to full view", self.main.exit_mini)
         m.exec(e.globalPos())
@@ -3980,16 +4054,14 @@ class MiniMeter(QtWidgets.QWidget):
     def set_rec(self, on):
         if on != self.rec.isVisible():
             self.rec.setVisible(on)
-            if on and not self.tgt.isVisible():
-                self.setFixedSize(290, 100)       # room for the REC pill under the thumb
-            elif not on and not self.tgt.isVisible():
-                self.setFixedSize(290, 84)
+            self.fit()                            # room for the REC pill under the thumb
 
     def update_view(self, value, color, state, sub):
         self.val.setText(fmt(value))
         self.val.setStyleSheet(f"color:{color}; font-size:34pt; font-weight:600; {MONO} background:transparent;")
         self.sub.setText(sub)
         self.thumb.setState(state)
+        self.sync_graph()
 
     def mousePressEvent(self, e):
         if e.button() == QtCore.Qt.LeftButton:
@@ -5491,14 +5563,18 @@ class SettingsDialog(QtWidgets.QDialog):
         tv = QtWidgets.QVBoxLayout(tw)
         tv.addWidget(QtWidgets.QLabel("Level ranges to aim for, e.g. Worship 80–90 dB or Speaking 65–70 dB.\n"
                                       "The active one shows as a green band and an \"in range\" note on the meter,\n"
-                                      "the mini meter and the session graph. Switch with the 🎯 picker or press T."))
-        self.tg_table = QtWidgets.QTableWidget(0, 3)
-        self.tg_table.setHorizontalHeaderLabels(["Name", "From (dB)", "To (dB)"])
+                                      "the mini meter and the session graph. Switch with the 🎯 picker or press T.\n"
+                                      "Tick Show to keep other ranges on the meter too, each in its own colour."))
+        self.tg_table = QtWidgets.QTableWidget(0, 4)
+        self.tg_table.setHorizontalHeaderLabels(["Name", "From (dB)", "To (dB)", "Show"])
+        self.tg_table.horizontalHeaderItem(3).setToolTip(
+            "Ticked ranges are always drawn on the meter (each in its own colour), alongside the active 🎯 target")
         self.tg_table.verticalHeader().setVisible(False)
         th = self.tg_table.horizontalHeader()
         th.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
         th.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
         th.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
+        th.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
         for tg in cfg.get("targets", []):
             self._add_target_row(tg)
         tv.addWidget(self.tg_table, 1)
@@ -5508,7 +5584,14 @@ class SettingsDialog(QtWidgets.QDialog):
                                                               lo=75.0, hi=85.0), edit=True))
         rem = QtWidgets.QPushButton("− Remove")
         rem.clicked.connect(self._remove_target_row)
-        tb_.addWidget(add); tb_.addWidget(rem); tb_.addStretch()
+        dflt = QtWidgets.QPushButton("Restore Worship + Speaking")
+        dflt.setToolTip("Adds the built-in Worship 80–90 dB and Speaking 65–70 dB ranges back "
+                        "(any that are missing; your own targets stay)")
+        dflt.clicked.connect(self._restore_default_targets)
+        all_ = QtWidgets.QPushButton("Show all")
+        all_.setToolTip("Tick Show on every range (click again to untick them all)")
+        all_.clicked.connect(self._toggle_show_all)
+        tb_.addWidget(add); tb_.addWidget(rem); tb_.addWidget(all_); tb_.addStretch(); tb_.addWidget(dflt)
         tv.addLayout(tb_)
         tf = QtWidgets.QFormLayout()
         self.tg_src = QtWidgets.QComboBox()
@@ -5600,10 +5683,28 @@ class SettingsDialog(QtWidgets.QDialog):
             sp = QtWidgets.QDoubleSpinBox(); sp.setRange(30, 130); sp.setDecimals(1); sp.setSingleStep(1)
             sp.setValue(float(tg[k])); sp.setSuffix(" dB")
             self.tg_table.setCellWidget(r, c, sp)
+        show = QtWidgets.QCheckBox(); show.setChecked(bool(tg.get("show")))
+        show.setToolTip("Always draw this range on the meter")
+        box = QtWidgets.QWidget(); bl = QtWidgets.QHBoxLayout(box); bl.setContentsMargins(6, 0, 6, 0)
+        bl.addWidget(show, 0, QtCore.Qt.AlignCenter); box.inner = show
+        self.tg_table.setCellWidget(r, 3, box)
         self.tg_table.resizeRowsToContents()
         if edit:
             self.tg_table.setCurrentCell(r, 0)
             self.tg_table.editItem(self.tg_table.item(r, 0))
+
+    def _restore_default_targets(self):
+        names = {(self.tg_table.item(r, 0).text().strip() if self.tg_table.item(r, 0) else "").lower()
+                 for r in range(self.tg_table.rowCount())}
+        for tg in DEFAULTS["targets"]:
+            if tg["name"].lower() not in names:
+                self._add_target_row(dict(tg))
+
+    def _toggle_show_all(self):
+        boxes = [self.tg_table.cellWidget(r, 3).inner for r in range(self.tg_table.rowCount())]
+        on = not all(b.isChecked() for b in boxes)
+        for b in boxes:
+            b.setChecked(on)
 
     def _remove_target_row(self):
         r = self.tg_table.currentRow()
@@ -5625,7 +5726,7 @@ class SettingsDialog(QtWidgets.QDialog):
                 name = f"{base} {n}"; n += 1
             seen.add(name)
             lo, hi = sorted((self.tg_table.cellWidget(r, 1).value(), self.tg_table.cellWidget(r, 2).value()))
-            out.append(dict(name=name, lo=lo, hi=hi))
+            out.append(dict(name=name, lo=lo, hi=hi, show=self.tg_table.cellWidget(r, 3).inner.isChecked()))
         return out
 
     def _browse(self, edit):
@@ -7032,7 +7133,8 @@ class MainWindow(QtWidgets.QMainWindow):
             names = [tg["name"] for tg in self.cfg["targets"]]
             if self.cfg.get("target") and self.cfg["target"] not in names:
                 self.cfg["target"] = names[0] if names else ""
-            if self.active_target() != old_tg:       # edited / removed: log it and redraw from now on
+            strip = lambda t: t and {k: t[k] for k in ("name", "lo", "hi")}
+            if strip(self.active_target()) != strip(old_tg):   # edited / removed: log it and redraw from now on
                 self.set_target(self.cfg["target"], quiet=True)
             else:
                 self.refresh_targets()
@@ -7522,6 +7624,10 @@ class MainWindow(QtWidgets.QMainWindow):
         tg = self.active_target()
         self.meter.history.target = tg
         self.meter.bar.target = tg
+        shown = [t for t in self.cfg.get("targets", []) if t.get("show") and (tg is None or t["name"] != tg["name"])]
+        extra = [(t, TARGET_EXTRA_COLORS[i % len(TARGET_EXTRA_COLORS)]) for i, t in enumerate(shown)]
+        self.meter.history.extra = extra
+        self.meter.bar.extra = extra
         self.meter.history.update(); self.meter.bar.update()
         self.update_target_note(force=True)
 

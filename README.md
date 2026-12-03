@@ -164,6 +164,8 @@ meter). Defaults: **Worship 80–90 dB** and **Speaking 65–70 dB**. The active
 The note is judged on **LAeq 1 min** by default so it doesn't flicker; switch to the live meter in
 **Settings → Targets**, where you can also rename, add, remove and change the ranges.
 
+**Show several ranges at once:** Settings → Targets → tick **Show** on any range (or click **Show all**). Ticked ranges stay on the meter's history and bar, each in its own colour; the active 🎯 target is still the green one that the "in range" note follows. **Restore Worship + Speaking** puts the built-in ranges back if you deleted them.
+
 ### Standards
 - A and C weighting: IEC 61672-1 Class 1 tolerance (checked automatically at 44.1, 48 and 96 kHz, see `tests/`).
 - Fast 125 ms / Slow 1 s exponential time weighting, checked with the IEC tone-burst and decay-rate tests.
@@ -212,6 +214,8 @@ running across Stop/Start. Guidance only; use a certified dosimeter for complian
   Defaults: LAeq 15 min ≥ 100, LCpeak ≥ 135.
 - **Export CSV…** (one row per second for the whole session), **PDF report…**, **New session**, **Schedule…**.
 - The **Date / Service** and Operator fields go on the report. Once logging starts, the log CSV, the PDF report and the session CSV for that session all go in the same folder.
+
+**■ Stop session** on the Session row ends the current logging session and saves the log and report as usual. The meter keeps running.
 
 ### Service · Planning Center Live
 ServiceSPL follows **Services Live**: when whoever runs Live advances to the next item, a new item starts, the log rows
@@ -292,6 +296,8 @@ The menu bar shows `● 87.3` with the dot in green / yellow / red. Click it for
 (start/stop, marker, logging, mini meter). Turn it off in Settings → Display.
 **Mini ⤡** shrinks to a small box with the thumb and the number. 📌 keeps it on top, ⤢ or double-click goes back.
 
+**Mini meter graph:** click **▾** on the mini meter (or right-click → Level graph) to fold open the level history graph, **▴** to close it. It remembers how you left it.
+
 ### Bitfocus Companion (Stream Deck)
 Also in the app: **Help → Guide → Stream Deck (Companion)**.
 
@@ -366,6 +372,7 @@ NDI needs the free **NDI Tools** (or NDI runtime) installed on the computer: htt
 | Problem | Fix |
 |---|---|
 | Reads 20–30 dB, doesn't move | macOS is giving the app silence: System Settings → Privacy & Security → Microphone → ServiceSPL on. Then quit and reopen. (The rename means macOS asks for the mic once more.) |
+| Worship / Speaking ranges gone | Pick one from the 🎯 picker (or press T) if it says "No target". If they were removed: Settings → Targets → **Restore Worship + Speaking**. |
 | Quits right after opening | Open it again: if the last start crashed, ServiceSPL resets the panel layout and starts clean. Errors are written to `~/Library/Logs/ServiceSPL/crash.log` (Mac) or `%APPDATA%\ServiceSPL\crash.log` (Windows); send that file along with a bug report. |
 | "ServiceSPL can't be opened" | Right-click → Open → Open, or Privacy & Security → Open Anyway. |
 | Levels way off with a UMIK cal file | Input volume must be 100 % in Audio MIDI Setup, and use the right file (0° vs 90°). Check with a calibrator. |
