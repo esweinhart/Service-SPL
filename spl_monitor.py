@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.1"
+APP_VERSION = "2.3.2"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -6729,10 +6729,15 @@ class MainWindow(QtWidgets.QMainWindow):
             else:
                 self.resize(int(scr.width() * 0.85), int(scr.height() * 0.85))
                 self.move(scr.center() - self.rect().center())
-            if self.cfg.get("dock_state"):
+            if self.cfg.get("dock_state") and not LAST_LAUNCH_CRASHED:
                 self.restoreState(QtCore.QByteArray(base64.b64decode(self.cfg["dock_state"])))
         except Exception:
             self.resize(int(scr.width() * 0.85), int(scr.height() * 0.85))
+        if LAST_LAUNCH_CRASHED:      # the saved layout may be what crashed it: start from the default layout
+            self.cfg["dock_state"] = None
+            QtCore.QTimer.singleShot(0, self.default_dock_sizes)
+            QtCore.QTimer.singleShot(1500, lambda: self.status.showMessage(
+                "ServiceSPL didn't open cleanly last time, so the panel layout was reset to the default.", 15000))
         # 2.2.5: RTA and Spectrogram sit side by side (left / right). Older saved layouts stacked them: re-split once.
         if self.cfg.get("dock_layout_v", 1) < 2:
             self.cfg["dock_layout_v"] = 2
@@ -6740,11 +6745,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.splitDockWidget(self.docks["rta"], self.docks["spectro"], QtCore.Qt.Horizontal)
                 QtCore.QTimer.singleShot(0, self.default_dock_sizes)
         # toolbars always on their own rows, whatever an older saved layout says
+        # Only move a bar that is actually somewhere else: removing and re-adding a toolbar right after
+        # restoreState() left a dangling toolbar entry in Qt 6.12 on macOS (crash on launch in 2.3.1).
         main_tb = self.findChild(QtWidgets.QToolBar, "toolbar")
-        self.addToolBar(QtCore.Qt.TopToolBarArea, main_tb)
-        self.addToolBar(QtCore.Qt.TopToolBarArea, self.tools_bar)
+        for tb, area in ((main_tb, QtCore.Qt.TopToolBarArea), (self.tools_bar, QtCore.Qt.TopToolBarArea),
+                         (self.outputs_bar, QtCore.Qt.BottomToolBarArea)):
+            if self.toolBarArea(tb) != area:
+                self.addToolBar(area, tb)
         self.tools_bar.hide()
-        self.addToolBar(QtCore.Qt.BottomToolBarArea, self.outputs_bar)
         for d in self.docks.values():          # panels that were floating in 2.0 come back inside the window
             if d.isFloating():
                 d.setFloating(False)
@@ -7980,9 +7988,90 @@ def check_https():
         return 1
 
 
+LAUNCH_FLAG = os.path.join(CFG_DIR, "launching.flag")   # exists from start-up until the window is up and running
+LAST_LAUNCH_CRASHED = False
+
+
+def launch_guard_begin():
+    """If the flag from the previous start is still there, that start crashed before the window came up."""
+    global LAST_LAUNCH_CRASHED
+    LAST_LAUNCH_CRASHED = os.path.exists(LAUNCH_FLAG)
+    try:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        with open(LAUNCH_FLAG, "w") as f:
+            f.write(APP_VERSION)
+    except Exception:
+        pass
+
+
+def launch_guard_end():
+    try:
+        os.remove(LAUNCH_FLAG)
+    except Exception:
+        pass
+
+
+CRASH_LOG = (os.path.expanduser("~/Library/Logs/ServiceSPL/crash.log") if sys.platform == "darwin"
+             else os.path.join(CFG_DIR, "crash.log"))
+_crash_fh = None
+
+
+def install_crash_log():
+    """Write Python errors and hard crashes (segfaults) to a log file. A double-clicked app has no
+    terminal, so without this a startup crash just looks like the app vanishing."""
+    global _crash_fh
+    try:
+        import faulthandler
+        os.makedirs(os.path.dirname(CRASH_LOG), exist_ok=True)
+        _crash_fh = open(CRASH_LOG, "a", buffering=1)
+        _crash_fh.write(f"\n=== {APP_NAME} {APP_VERSION} started {datetime.datetime.now():%Y-%m-%d %H:%M:%S} "
+                        f"({sys.platform}, Python {sys.version.split()[0]}) ===\n")
+        faulthandler.enable(_crash_fh)
+    except Exception:
+        return
+    import traceback
+    prev = sys.excepthook
+
+    def hook(t, v, tb):
+        try:
+            _crash_fh.write(f"--- {datetime.datetime.now():%H:%M:%S} unhandled error ---\n")
+            traceback.print_exception(t, v, tb, file=_crash_fh)
+        except Exception:
+            pass
+        prev(t, v, tb)
+    sys.excepthook = hook
+
+
+def smoke_test(secs=6.0):
+    """Build check: open the real main window, let timers run for a few seconds, close it.
+    Exit code 0 = the app launches; anything else = it would crash on the user's machine."""
+    errors = []
+    prev = sys.excepthook
+
+    def hook(t, v, tb):
+        errors.append(t.__name__)
+        prev(t, v, tb)
+    sys.excepthook = hook
+    app = QtWidgets.QApplication.instance()
+
+    def done():
+        try:
+            HOST.close()
+        except Exception as e:
+            errors.append(repr(e))
+        print("SMOKE TEST " + ("FAILED: " + ", ".join(errors) if errors else "OK"), flush=True)
+        os._exit(1 if errors else 0)
+    QtCore.QTimer.singleShot(int(secs * 1000), done)
+    return app
+
+
 def main():
     if "--check-https" in sys.argv:
         sys.exit(check_https())
+    install_crash_log()
+    launch_guard_begin()
+    if LAST_LAUNCH_CRASHED and _crash_fh:
+        _crash_fh.write("previous launch did not finish starting up: saved panel layout skipped\n")
     QtWidgets.QApplication.setHighDpiScaleFactorRoundingPolicy(
         QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QtWidgets.QApplication(sys.argv)
@@ -7995,6 +8084,9 @@ def main():
     w = MainWindow()
     HOST = w
     w.show()
+    QtCore.QTimer.singleShot(3000, launch_guard_end)     # survived show() + first layouts and timers
+    if "--smoke-test" in sys.argv:
+        smoke_test()
     sys.exit(app.exec())
 
 
