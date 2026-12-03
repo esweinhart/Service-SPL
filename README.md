@@ -215,6 +215,8 @@ running across Stop/Start. Guidance only; use a certified dosimeter for complian
 - **Export CSV…** (one row per second for the whole session), **PDF report…**, **New session**, **Schedule…**.
 - The **Date / Service** and Operator fields go on the report. Once logging starts, the log CSV, the PDF report and the session CSV for that session all go in the same folder.
 
+**■ Stop / ▶ Start** on the Session row stops logging (the log and report are saved as usual) and the meter in one click; click again to start the meter.
+
 ### Service · Planning Center Live
 ServiceSPL follows **Services Live**: when whoever runs Live advances to the next item, a new item starts, the log rows
 get stamped with it, and the levels are kept per item. Setup takes about 3 minutes, once.

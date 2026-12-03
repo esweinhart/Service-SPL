@@ -3139,6 +3139,28 @@ class DosePanel(QtWidgets.QWidget):
 
 
 class SessionPanel(QtWidgets.QWidget):
+    def _stop_start(self):
+        """■ Stop: stop logging (files are saved, as with the Log button) and the meter. ▶ Start: start the meter."""
+        m = self.main
+        if m.running() or m.log_writer:
+            if m.log_writer:
+                m.log_btn.click()
+            if m.running():
+                m.run_btn.click()
+        else:
+            m.run_btn.click()
+        self._sync_stop()
+
+    def _sync_stop(self):
+        m = self.main
+        busy = bool(m.running() or m.log_writer)
+        if busy == self._run_state:
+            return
+        self._run_state = busy
+        self.stop_btn.setText("■ Stop" if busy else "▶ Start")
+        self.stop_btn.setToolTip("Stop the meter and logging (the log and report are saved as usual)" if busy
+                                 else "Start the meter")
+
     def __init__(self, main):
         super().__init__()
         self.main = main
@@ -3153,6 +3175,10 @@ class SessionPanel(QtWidgets.QWidget):
         self.view.currentTextChanged.connect(self._view)
         mk = QtWidgets.QPushButton("◆ Marker"); mk.setToolTip("Drop a marker (shortcut M)")
         mk.clicked.connect(lambda: main.add_marker())
+        self.stop_btn = QtWidgets.QPushButton("■ Stop")
+        self.stop_btn.clicked.connect(self._stop_start)
+        self._run_state = None
+        t = QtCore.QTimer(self); t.timeout.connect(self._sync_stop); t.start(500)
         self.graph = SessionGraph(main)
         self.graph.viewChanged.connect(self.sync_scroll)
         new = QtWidgets.QPushButton("New session"); new.clicked.connect(lambda: main.new_session())
@@ -3169,7 +3195,7 @@ class SessionPanel(QtWidgets.QWidget):
         zin.clicked.connect(lambda: self.graph.zoom(0.5))
         zout.clicked.connect(lambda: self.graph.zoom(2.0))
         self.live.clicked.connect(lambda: self.graph.reset_view())
-        v.addWidget(flow_row(self.info, self.view, zin, zout, self.live, mk, new, ecsv, epdf, sch))
+        v.addWidget(flow_row(self.info, self.view, zin, zout, self.live, self.stop_btn, mk, new, ecsv, epdf, sch))
         meta = QtWidgets.QHBoxLayout()
         self.venue = QtWidgets.QLineEdit(c["venue"]); self.venue.setPlaceholderText("Date / Service")
         self.venue.setToolTip("Name for this session: goes on the PDF report")
