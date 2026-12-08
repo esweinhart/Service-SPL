@@ -112,6 +112,35 @@ def test_ln():
     ok("LA10 is above the background", recs[-1]["L10"] > l90 + 3, f"{recs[-1]['L10']:.1f}")
 
 
+def test_rta_resolutions_and_scale():
+    for frac, nmin in ((1, 10), (3, 31), (6, 60), (12, 118)):
+        b = sm.OctaveBank(FS, frac)
+        ok(f"RTA 1/{frac}: {len(b.fc)} bands, 20 Hz - 20 kHz", len(b.fc) >= nmin and b.fc[0] < 35 and b.fc[-1] > 15000)
+        k = len(b.fc) // 2
+        x = tone(b.fc[k], 2.0)
+        for i in range(0, len(x), 1024):
+            b.process(x[i:i + 1024])
+        b.reset_leq()
+        for i in range(0, len(x), 1024):
+            b.process(x[i:i + 1024])
+        lv = 10 * np.log10(b.levels("Leq"))
+        ok(f"RTA 1/{frac} centre band reads a sine at -3.01", abs(lv[k] + 3.01) < 0.3, f"{lv[k]:.2f}")
+    ok("1/3 bank keeps the classic labels", sm.ThirdOctaveBank(FS).labels == sm.RTA_LABELS)
+    ok("1/1 labels are octave names", sm.OctaveBank(FS, 1).labels[:3] == ["31.5", "63", "125"])
+    sc = sm.SteadyScale()
+    lo, hi = sc.update(85, now=0)
+    ok("auto scale starts above the loudest band", hi == 100 and lo == 10, f"{lo}-{hi}")
+    ok("auto scale ignores small wiggles", all(sc.update(v, now=t * 0.05)[1] == 100 for t, v in enumerate([70, 88, 60, 91, 75] * 20)))
+    ok("auto scale jumps up at once when a band would clip", sc.update(97, now=10)[1] == 110)
+    sc.update(60, now=11)
+    ok("auto scale waits before coming down", sc.update(60, now=14)[1] == 110)
+    ok("auto scale comes down after a quiet spell", sc.update(60, now=17.5)[1] == 70)
+    lv = np.full(60, 70.0) + np.random.default_rng(1).normal(0, 1.5, 60)
+    ok("feedback: none on a smooth spectrum", sm.feedback_bands(lv, 6) == [])
+    lv[25] += 18
+    ok("feedback: flags a band ringing 18 dB above its neighbours", sm.feedback_bands(lv, 6) == [25])
+
+
 def test_eq_and_osc():
     fc = np.array([1000 * 10 ** (n / 10) for n in range(-17, 14)])
     labels = sm.RTA_LABELS
@@ -199,7 +228,7 @@ def test_v21_helpers():
 
 
 if __name__ == "__main__":
-    for t in (test_true_peak, test_rta, test_cal_file, test_dose, test_pink, test_ln, test_eq_and_osc,
+    for t in (test_true_peak, test_rta, test_rta_resolutions_and_scale, test_cal_file, test_dose, test_pink, test_ln, test_eq_and_osc,
               test_cal_formats, test_settings_backup, test_v21_helpers):
         print(t.__name__)
         t()

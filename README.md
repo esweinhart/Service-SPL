@@ -184,7 +184,15 @@ and then the history graph as it gets short, and panels shrink down to their tit
 don't need for the tiniest window, or use **Mini ⤡** for a floating always-on-top box.
 
 ### RTA · 1/3 octave
-Weighting Z/A/C, speed Fast/Slow/**Leq** (average since **Reset**). White ticks are peak hold.
+- **Weighting** Z (flat) / A / C, **Speed** Fast / Slow / **Leq** (long average since **Reset**).
+- **Resolution** 1/1, 1/3 (classic 31 bands), 1/6 or 1/12 octave. Use 1/12 to hunt feedback.
+- **View** Bars or Line.
+- **Scale** Auto (steady: only moves up when a band would clip, and down after ~6 s of quieter sound) or a fixed
+  range (0–120, 20–120, 30–110, 40–100 dB SPL).
+- **Freeze** keeps the current trace as a yellow reference line (saved until you clear it), e.g. the pink-noise check
+  before the service.
+- **Options**: peak hold (Falling caps / Hold / Off), target curve overlay (Flat, worship house curve, X-curve…, lined
+  up on 250 Hz–4 kHz), and **Flag feedback** (a band ringing 10 dB+ above its neighbours for ½ s turns red with a ⚠ label).
 
 ### Spectrogram
 Its own panel, so you can place it anywhere or close it. It scrolls the last ~20 seconds, 20 Hz at the bottom to
