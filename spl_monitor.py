@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.8"
+APP_VERSION = "2.3.9"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -893,7 +893,7 @@ GLOSSARY = {
     "Spectrogram": "<b>Spectrogram</b> shows the spectrum over time. Frequency runs low to high, time scrolls, "
                    "and brighter means louder. It's handy for catching feedback rings (a bright steady line), hum "
                    "(lines at 60/120 Hz) and how the bass builds through a song.",
-    "Red at": "The level where the big number turns <b>red</b> (thumbs down). It turns yellow a few dB before "
+    "Red at": "The level where the big number turns <b>red</b> (fader-down icon). It turns yellow a few dB before "
               "this (set in Settings, Meter). Alarm rules in the Session panel can also log or flash at their own levels.",
     "Dose": "<b>Noise dose</b> is how much of a day's allowed sound exposure has been used so far. 100 % is the "
             "full daily limit. Louder sound uses it up much faster: with a 3 dB exchange rate, every +3 dB halves "
@@ -2053,16 +2053,47 @@ THUMB_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
   <line x1="62" y1="73" x2="75" y2="73"/>
 </g>
 </svg>"""
+# "Too loud": a red disc with a fader being pulled down (friendlier than a thumbs-down).
+FADER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<defs>
+  <linearGradient id="fdrBg" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#f05a5a"/><stop offset="1" stop-color="#c92e2e"/>
+  </linearGradient>
+  <linearGradient id="fdrCap" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#d4d7dc"/>
+  </linearGradient>
+</defs>
+<circle cx="50" cy="50" r="48" fill="url(#fdrBg)"/>
+<g stroke="#ffffff" stroke-opacity="0.45" stroke-width="2.5" stroke-linecap="round">
+  <line x1="24" y1="26" x2="32" y2="26"/>
+  <line x1="24" y1="38" x2="32" y2="38"/>
+  <line x1="24" y1="50" x2="32" y2="50"/>
+  <line x1="24" y1="62" x2="32" y2="62"/>
+  <line x1="24" y1="74" x2="32" y2="74"/>
+</g>
+<rect x="38.5" y="18" width="9" height="64" rx="4.5" fill="#8a1c1c"/>
+<rect x="28" y="56" width="30" height="17" rx="3.5" fill="url(#fdrCap)"/>
+<line x1="31" y1="64.5" x2="55" y2="64.5" stroke="#c92e2e" stroke-width="2.5" stroke-linecap="round"/>
+<g stroke="#ffffff" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+  <line x1="72" y1="32" x2="72" y2="66"/>
+  <polyline points="63,57 72,67 81,57"/>
+</g>
+</svg>"""
+
+
+def meter_svg(state):
+    """The meter icon for a state: green thumbs-up (good), red fader-down (bad), grey thumb (off)."""
+    if state == "bad":
+        return FADER_SVG
+    return THUMB_SVG.format(bg="#2ea866" if state == "good" else "#8a9099", xf=THUMB_NUDGE)
 
 
 class Thumb(QtWidgets.QWidget):
-    """Green thumbs-up below the red level, red thumbs-down at/above it, grey when stopped."""
+    """Green thumbs-up below the red level, red fader-down at/above it, grey when stopped."""
     def __init__(self, size=150):
         super().__init__()
         self.setFixedSize(size, size)
-        self.r = {k: QtSvg.QSvgRenderer(QtCore.QByteArray(THUMB_SVG.format(bg=bg, xf=xf).encode()))
-                  for k, bg, xf in (("good", "#2ea866", THUMB_NUDGE), ("bad", "#e03b3b", "rotate(180 50 50) " + THUMB_NUDGE),
-                                    ("off", "#8a9099", THUMB_NUDGE))}
+        self.r = {k: QtSvg.QSvgRenderer(QtCore.QByteArray(meter_svg(k).encode())) for k in ("good", "bad", "off")}
         self.state = "off"
 
     def set_size(self, px):
@@ -4968,9 +4999,7 @@ def paint_meter_card(p, r, d, transparent=False):
     ts = H * 0.5
     st = d.get("state", "off")
     if st not in _THUMB_RENDER:
-        bg, xf = {"good": ("#2ea866", THUMB_NUDGE), "bad": ("#e03b3b", "rotate(180 50 50) " + THUMB_NUDGE)}.get(
-            st, ("#8a9099", THUMB_NUDGE))
-        _THUMB_RENDER[st] = QtSvg.QSvgRenderer(QtCore.QByteArray(THUMB_SVG.format(bg=bg, xf=xf).encode()))
+        _THUMB_RENDER[st] = QtSvg.QSvgRenderer(QtCore.QByteArray(meter_svg(st).encode()))
     _THUMB_RENDER[st].render(p, QtCore.QRectF(r.left() + pad, r.top() + (H - ts) / 2 - H * 0.05, ts, ts))
     f = QtGui.QFont("Menlo"); f.setStyleHint(QtGui.QFont.Monospace); f.setBold(True); f.setPixelSize(int(H * 0.42))
     p.setFont(f); p.setPen(QtGui.QColor(d.get("color", "#e8e8e8")))
@@ -5787,12 +5816,12 @@ body.g #thumb{height:min(44vh,18vw)} body.g #val{font-size:min(36vh,14vw)} body.
 <div id="graph"><canvas id="cv"></canvas></div>
 <button id="gbtn" title="Show / hide the level graph">▾ graph</button>
 <script>
-const SVG=__SVG__, NUDGE=__NUDGE__;
+const SVG=__SVG__, NUDGE=__NUDGE__, FADER=__FADER__;
 const BG={good:"#2ea866",bad:"#e03b3b",off:"#3a3f47"};
 let last="";
 function thumb(st){if(st===last)return;last=st;
- document.getElementById("thumb").innerHTML=SVG.replaceAll("{bg}",BG[st])
-  .replaceAll("{xf}",(st==="bad"?"rotate(180 50 50) ":"")+NUDGE).replace("<svg ","<svg height='100%' ");}
+ const svg=st==="bad"?FADER:SVG.replaceAll("{bg}",BG[st]).replaceAll("{xf}",NUDGE);
+ document.getElementById("thumb").innerHTML=svg.replace("<svg ","<svg height='100%' ");}
 async function poll(){
  try{const r=await fetch("/data",{cache:"no-store"});const d=await r.json();
   const v=document.getElementById("val");
@@ -5846,7 +5875,8 @@ class WebView:
         self.state = {"value": None, "color": "#e8e8e8", "state": "off", "sub": "stopped"}
         self.api = {}
         self.hist = {"secs": 300, "pts": [], "bands": [], "warn": 95, "alarm": 100}   # for the graph, ~1/s
-        page = WEB_PAGE.replace("__SVG__", json.dumps(THUMB_SVG)).replace("__NUDGE__", json.dumps(THUMB_NUDGE)).encode()
+        page = (WEB_PAGE.replace("__SVG__", json.dumps(THUMB_SVG)).replace("__NUDGE__", json.dumps(THUMB_NUDGE))
+                .replace("__FADER__", json.dumps(FADER_SVG)).encode())
         view = self
 
         class H(BaseHTTPRequestHandler):
@@ -5947,7 +5977,7 @@ class SettingsDialog(QtWidgets.QDialog):
         f.addRow("Meter weighting", with_tip(self.w, "Weighting"))
         f.addRow("Meter speed", with_tip(self.t, "Speed"))
         f.addRow("Yellow warning starts", self.warn)
-        f.addRow("Turn red / thumbs down at (dB)", self.alarm)
+        f.addRow("Turn red / fader-down at (dB)", self.alarm)
         f.addRow("Thumb / color follows", self.src)
         f.addRow("Long Leq window", with_tip(self.long, "Long window"))
         main = parent if hasattr(parent, "calibrate") else None
@@ -6754,7 +6784,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.red_at = QtWidgets.QDoubleSpinBox()
         self.red_at.setRange(50, 130); self.red_at.setDecimals(1); self.red_at.setSingleStep(1)
         self.red_at.setSuffix(" dB"); self.red_at.setValue(self.cfg["alarm"])
-        self.red_at.setToolTip("Readings at or above this level turn red and show thumbs down")
+        self.red_at.setToolTip("Readings at or above this level turn red and show the fader-down icon")
         self.red_at.valueChanged.connect(self.set_red_at)
         red_tip = InfoTip(GLOSSARY["Red at"]); red_tip.setContentsMargins(4, 0, 4, 0)
         rl.addWidget(lbl); rl.addWidget(self.red_at); rl.addWidget(red_tip)
@@ -8119,7 +8149,7 @@ class MainWindow(QtWidgets.QMainWindow):
         judged = main if self.cfg["thumb_src"] == "live" else self.last_1m
         now = time.time()
         if np.isfinite(judged) and judged >= self.cfg["alarm"]:
-            self.bad_until = now + 3.0          # hold thumbs-down 3 s so it doesn't flicker
+            self.bad_until = now + 3.0          # hold the fader-down icon 3 s so it doesn't flicker
         self.thumb.setState("bad" if now < self.bad_until else "good")
         col = T["red"] if now < self.bad_until else self.color_for(main)
         m.main_tile.set(main, col)
