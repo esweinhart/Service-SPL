@@ -7,7 +7,7 @@ needed) and on Windows.
 
 **What it does**
 
-- Big live meter (LAS by default) with a thumbs up/down, a 5-minute scrolling history and yellow/red levels
+- Big live meter (LAS by default) with a green thumbs-up when in range and a red fader-down icon when too loud, a 5-minute scrolling history and yellow/red levels
 - LAeq 1 min / 15 min / since reset, LCeq, LAFmax, true-peak LCpeak, LA10 / LA50 / LA90
 - Calibration wizard with a **profile per mic**: acoustic calibrator, UMIK-1/UMIK-2 cal files, or manual numbers
 - **1/3-octave RTA** and a scrolling **spectrogram**
