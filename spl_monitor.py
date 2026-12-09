@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.7"
+APP_VERSION = "2.3.8"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -52,7 +52,8 @@ DEFAULTS = dict(
     alarm_rules=[dict(on=True, metric="LAeq long", thr=100.0),
                  dict(on=True, metric="LCpeak", thr=135.0),
                  dict(on=False, metric="LCeq long", thr=115.0)],
-    rta_weight="Z", rta_speed="F", spec_top=100.0, spec_range=70.0,
+    rta_weight="Z", rta_speed="F", rta_view="Bars", rta_scale="Auto", rta_res=3, rta_peak="Falling",
+    rta_target="Off", rta_feedback=True, rta_ref=None, spec_top=100.0, spec_range=70.0,
     noise=dict(out_device=None, channels="Left + Right", level=-20.0),
     session_view=600, venue="", operator="",
     companion_on=False, companion_host="127.0.0.1", companion_port=12321, companion_button="", companion_layout="one",
@@ -229,18 +230,41 @@ RTA_LABELS = ["20", "25", "31.5", "40", "50", "63", "80", "100", "125", "160", "
               "10k", "12.5k", "16k", "20k"]
 
 
-class ThirdOctaveBank:
-    """IEC 61260 style 1/3-octave bank (base-10, 6th-order Butterworth bands), 20 Hz - 20 kHz."""
-    def __init__(self, fs):
-        self.fs = fs
+def band_label(fc):
+    """Short label for a band centre: 63, 125, 1.25k, 12.5k ..."""
+    if fc < 100:
+        return f"{fc:.1f}".rstrip("0").rstrip(".")
+    if fc < 1000:
+        return f"{fc:.0f}"
+    k = fc / 1000
+    return (f"{k:.2f}" if k < 10 else f"{k:.1f}").rstrip("0").rstrip(".") + "k"
+
+
+RTA_RES = {"1/1": 1, "1/3": 3, "1/6": 6, "1/12": 12}
+
+
+class OctaveBank:
+    """IEC 61260 style 1/b-octave bank (base-10, 6th-order Butterworth bands), 20 Hz - 20 kHz.
+    b = 1, 3, 6 or 12. Odd b: bands centred on 1 kHz; even b: 1 kHz sits on a band edge (IEC 61260)."""
+    def __init__(self, fs, frac=3):
+        self.fs, self.frac = fs, frac
         self.fc, self.labels, self.sos = [], [], []
-        for i, n in enumerate(range(-17, 14)):
-            fc = 1000.0 * 10 ** (n / 10)
-            lo, hi = fc * 10 ** (-1 / 20), fc * 10 ** (1 / 20)
+        G = 10 ** 0.3
+        for n in range(-24 * frac, 24 * frac):
+            x = n / frac if frac % 2 else (2 * n + 1) / (2 * frac)
+            fc = 1000.0 * G ** x
+            if fc < 17.5 or fc > 21000:
+                continue
+            lo, hi = fc * G ** (-1 / (2 * frac)), fc * G ** (1 / (2 * frac))
             if hi >= 0.49 * fs:
                 break
             self.fc.append(fc)
-            self.labels.append(RTA_LABELS[i])
+            if frac == 3 and -17 <= n <= 13:
+                self.labels.append(RTA_LABELS[n + 17])
+            elif frac == 1 and -17 <= 3 * n <= 13:
+                self.labels.append(RTA_LABELS[3 * n + 17])
+            else:
+                self.labels.append(band_label(fc))
             self.sos.append(signal.butter(3, [lo, hi], btype="bandpass", fs=fs, output="sos"))
         self.zi = [np.zeros((s.shape[0], 2)) for s in self.sos]
         nb = len(self.fc)
@@ -269,6 +293,12 @@ class ThirdOctaveBank:
         if speed == "Leq":
             return self.leq_sum / max(self.leq_n, 1)
         return self.fast if speed == "F" else self.slow
+
+
+class ThirdOctaveBank(OctaveBank):
+    """The classic 31-band 1/3-octave bank (room EQ, tests)."""
+    def __init__(self, fs):
+        super().__init__(fs, 3)
 
 
 class Dosimeter:
@@ -832,10 +862,33 @@ GLOSSARY = {
                  + WEIGHT_TXT["A"] + "<br><br>" + WEIGHT_TXT["C"] + "<br><br>" + WEIGHT_TXT["Z"],
     "Speed": "<b>Time weighting</b> is how quickly the meter reacts.<br><br>" + TIME_TXT["F"] + "<br><br>" + TIME_TXT["S"],
     "RTA speed": "How quickly the bars react.<br><br>" + TIME_TXT["F"] + "<br><br>" + TIME_TXT["S"]
-                 + "<br><br><b>Leq</b> averages everything since Reset. It's great for a steady, settled view "
+                 + "<br><br><b>Leq</b> is the long average: it averages everything since Reset. It's great for a steady, settled view "
                    "while you EQ the room with pink noise.",
-    "RTA": "<b>RTA (real-time analyzer)</b> splits the sound into 31 one-third-octave bands, from 20 Hz to 20 kHz. "
-           "Each bar is the level of one band, and the white ticks hold the peaks. Use it with pink noise to spot "
+    "RTA res": "<b>Resolution</b>: how many bands per octave.<br><br>"
+               "<b>1/1</b>: 10 wide octave bands, the big picture.<br>"
+               "<b>1/3</b>: the classic 31-band RTA, matches a 31-band graphic EQ.<br>"
+               "<b>1/6</b> and <b>1/12</b>: narrow bands for hunting feedback and ringing frequencies.<br><br>"
+               "Narrower bands each catch less energy, so the whole trace sits lower at 1/6 and 1/12. That's normal.",
+    "RTA freeze": "<b>Freeze</b> grabs the current trace as a reference (yellow line) and keeps it on screen while the "
+                  "live trace carries on, so you can compare. Great for: freeze the pink-noise check before the "
+                  "service, then watch how the room sounds with people in it.<br><br>"
+                  "It stays saved until you click Freeze again to clear it. Changing resolution clears it.",
+    "RTA options": "<b>Peak hold</b>: Falling caps hang at each band's max for a moment, then drift down. "
+                   "Hold keeps them until Reset. Off hides them.<br><br>"
+                   "<b>Target curve</b>: draws a house curve (green) lined up with your trace from 250 Hz to 4 kHz. "
+                   "EQ toward it.<br><br>"
+                   "<b>Flag feedback</b>: a band that rings 10 dB or more above its neighbours for half a second "
+                   "turns red and gets labelled at the top. Works best at 1/6 or 1/12.",
+    "RTA view": "<b>Bars</b>: one bar per band, with peak-hold caps.<br><br>"
+                "<b>Line</b>: a smooth curve through the bands, with the peak hold as a dashed line. "
+                "Easier to read the overall tilt of the room.",
+    "RTA scale": "The dB SPL range on the left of the RTA.<br><br>"
+                 "<b>Auto</b> sets itself from the loudest band but stays put: it only moves up if a band would go "
+                 "off the top, and only comes back down after things have been quieter for about 6 seconds.<br><br>"
+                 "Pick a fixed range (like <b>20–120</b>) if you never want it to move.",
+    "RTA": "<b>RTA (real-time analyzer)</b> splits the sound into bands from 20 Hz to 20 kHz "
+           "(31 one-third-octave bands by default; pick 1/1, 1/6 or 1/12 under Resolution). "
+           "Each bar is the level of one band, and the white caps hold the peaks. Use it with pink noise to spot "
            "room modes and to EQ: a flat room shows roughly level bars.",
     "Spectrogram": "<b>Spectrogram</b> shows the spectrum over time. Frequency runs low to high, time scrolls, "
                    "and brighter means louder. It's handy for catching feedback rings (a bright steady line), hum "
@@ -2328,36 +2381,182 @@ def spec_lut():
     return SPEC_LUT
 
 
+RTA_SCALES = ["Auto", "0–120", "20–120", "30–110", "40–100"]   # dB SPL ranges for the RTA's left axis
+
+
+class SteadyScale:
+    """Auto range that doesn't jump: goes up at once when a level would clip, comes down only after
+    the spectrum has stayed well below the top for a few seconds. Always 10 dB steps."""
+    def __init__(self, span=90, floor=0, min_top=60, drop_db=20, hold_s=6.0):
+        self.span, self.floor, self.min_top, self.drop_db, self.hold_s = span, floor, min_top, drop_db, hold_s
+        self.hi, self._low_since = None, None
+
+    def update(self, peak, now=None):
+        now = time.monotonic() if now is None else now
+        want = max(10 * math.ceil((peak + 8) / 10), self.min_top)
+        if self.hi is None or want > self.hi:
+            self.hi, self._low_since = want, None
+        elif want <= self.hi - self.drop_db:
+            if self._low_since is None:
+                self._low_since = now
+            elif now - self._low_since >= self.hold_s:
+                self.hi, self._low_since = want, None
+        else:
+            self._low_since = None
+        return max(self.hi - self.span, self.floor), self.hi
+
+    def reset(self):
+        self.hi, self._low_since = None, None
+
+
+RTA_SCALES = ["Auto", "0–120", "20–120", "30–110", "40–100"]   # dB SPL ranges for the RTA's left axis
+RTA_PEAK_HOLD_S, RTA_PEAK_FALL_DB_S = 1.5, 8.0                  # falling peak caps: hang, then drift down
+RTA_FB_DB, RTA_FB_MIN_SPL, RTA_FB_HOLD_S = 10.0, 55.0, 0.5      # feedback flag: dB above neighbours, floor, time
+
+
+class SteadyScale:
+    """Auto range that doesn't jump: goes up at once when a level would clip, comes down only after
+    the spectrum has stayed well below the top for a few seconds. Always 10 dB steps."""
+    def __init__(self, span=90, floor=0, min_top=60, drop_db=20, hold_s=6.0):
+        self.span, self.floor, self.min_top, self.drop_db, self.hold_s = span, floor, min_top, drop_db, hold_s
+        self.hi, self._low_since = None, None
+
+    def update(self, peak, now=None):
+        now = time.monotonic() if now is None else now
+        want = max(10 * math.ceil((peak + 8) / 10), self.min_top)
+        if self.hi is None or want > self.hi:
+            self.hi, self._low_since = want, None
+        elif want <= self.hi - self.drop_db:
+            if self._low_since is None:
+                self._low_since = now
+            elif now - self._low_since >= self.hold_s:
+                self.hi, self._low_since = want, None
+        else:
+            self._low_since = None
+        return max(self.hi - self.span, self.floor), self.hi
+
+    def reset(self):
+        self.hi, self._low_since = None, None
+
+
+def feedback_bands(levels, frac, thr=RTA_FB_DB, floor=RTA_FB_MIN_SPL):
+    """Indexes of bands that stick up thr dB or more above their neighbourhood (median of the bands
+    2-4 away on each side at 1/6 and 1/12, 1-3 away at 1/1 and 1/3) and are a local maximum."""
+    lv = np.asarray(levels, float)
+    n = len(lv)
+    near, far = (2, 4) if frac >= 6 else (1, 3)
+    out = []
+    for i in range(1, n - 1):
+        if lv[i] < floor or lv[i] < lv[i - 1] or lv[i] < lv[i + 1]:
+            continue
+        nb = [lv[j] for d in range(near, far + 1) for j in (i - d, i + d) if 0 <= j < n]
+        if len(nb) >= 2 and lv[i] - float(np.median(nb)) >= thr:
+            out.append(i)
+    return out
+
+
 class RtaWidget(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
-        self.labels, self.levels = [], np.zeros(0)
-        self.peaks = np.zeros(0)
+        self.labels, self.levels, self.fc = [], np.zeros(0), np.zeros(0)
+        self.peaks, self.peak_t = np.zeros(0), np.zeros(0)
         self.lo, self.hi = 20, 120
+        self.view, self.scale, self.peak_mode = "Bars", "Auto", "Falling"
+        self.frac, self.target, self.flag_fb = 3, "Off", True
+        self.ref = None              # frozen reference trace (np.array), same bands as the live one
+        self.auto = SteadyScale()
+        self._anchor = None          # smoothed 250 Hz - 4 kHz level the target curve sits on
+        self._fb_since = {}          # band -> time it started ringing
+        self.fb_now = []
         self.setMinimumHeight(90)
 
-    def set_data(self, labels, levels):
-        if len(labels) != len(self.labels):
-            self.peaks = np.full(len(labels), -999.0)
-        self.labels, self.levels = labels, levels
-        self.peaks = np.maximum(self.peaks, levels)
+    def set_view(self, view):
+        self.view = view
         self.update()
+
+    def set_scale(self, scale):
+        self.scale = scale
+        self.auto.reset()
+        self.update()
+
+    def set_data(self, labels, levels, fc=None):
+        now = time.monotonic()
+        if len(labels) != len(self.labels) or list(labels) != list(self.labels):
+            self.peaks = np.full(len(labels), -999.0)
+            self.peak_t = np.full(len(labels), now)
+            self._fb_since = {}
+        self.labels, self.levels = list(labels), np.asarray(levels, float)
+        if fc is not None:
+            self.fc = np.asarray(fc, float)
+        if self.peak_mode == "Falling":
+            age = now - self.peak_t
+            fall = np.where(age > RTA_PEAK_HOLD_S, (age - RTA_PEAK_HOLD_S) * RTA_PEAK_FALL_DB_S, 0.0)
+            shown = self.peaks - fall
+            new = self.levels >= shown
+            self.peaks = np.where(new, self.levels, self.peaks)
+            self.peak_t = np.where(new, now, self.peak_t)
+        else:
+            self.peaks = np.maximum(self.peaks, self.levels)
+        if self.flag_fb:
+            hot = set(feedback_bands(self.levels, self.frac))
+            self._fb_since = {i: self._fb_since.get(i, now) for i in hot}
+            self.fb_now = sorted(i for i, t0 in self._fb_since.items() if now - t0 >= RTA_FB_HOLD_S)
+        else:
+            self._fb_since, self.fb_now = {}, []
+        self.update()
+
+    def shown_peaks(self):
+        if self.peak_mode == "Falling" and len(self.peaks):
+            age = time.monotonic() - self.peak_t
+            return self.peaks - np.where(age > RTA_PEAK_HOLD_S, (age - RTA_PEAK_HOLD_S) * RTA_PEAK_FALL_DB_S, 0.0)
+        return self.peaks
 
     def reset_peaks(self):
         self.peaks = np.full(len(self.labels), -999.0)
+        self.peak_t = np.full(len(self.labels), time.monotonic())
+        self._fb_since, self.fb_now = {}, []
+        self._anchor = None
+        self.auto.reset()
+
+    def _range(self):
+        if self.scale != "Auto":
+            try:
+                lo, hi = (int(t) for t in self.scale.replace("–", "-").split("-"))
+                return lo, hi
+            except ValueError:
+                pass
+        if len(self.levels) and np.isfinite(np.nanmax(self.levels)):
+            top = float(np.nanmax(self.levels))
+            if self.ref is not None and len(self.ref) == len(self.levels):
+                top = max(top, float(np.nanmax(self.ref)))
+            return self.auto.update(top)
+        return self.lo, self.hi
+
+    def _target_curve(self):
+        """Target levels per band, or None. Sits on the (smoothed) 250 Hz - 4 kHz level of the
+        frozen reference if there is one, else the live trace."""
+        fn = EQ_TARGETS.get(self.target)
+        if fn is None or not len(self.fc) or len(self.fc) != len(self.levels):
+            return None
+        mid = (self.fc >= 250) & (self.fc <= 4000)
+        if not mid.any():
+            return None
+        tgt = fn(self.fc)
+        src = self.ref if self.ref is not None and len(self.ref) == len(self.levels) else self.levels
+        a = float(np.mean(src[mid] - tgt[mid]))
+        self._anchor = a if self._anchor is None or src is self.ref else self._anchor + 0.05 * (a - self._anchor)
+        return tgt + self._anchor
 
     def paintEvent(self, _):
         p = QtGui.QPainter(self)
         r = QtCore.QRectF(self.rect().adjusted(32, 6, -6, -18))
         p.fillRect(r, QtGui.QColor(T["track"]))
         f = p.font(); f.setPointSize(8); p.setFont(f)
-        if len(self.levels):
-            hi = max(np.nanmax(self.levels) + 10, 60)
-            self.hi = 10 * math.ceil(hi / 10)
-            self.lo = max(self.hi - 90, 0)       # 0 dB SPL (threshold of hearing) is the floor
-        span = self.hi - self.lo
+        self.lo, self.hi = self._range()
+        span = max(self.hi - self.lo, 10)
         y = lambda v: r.bottom() - (min(max(v, self.lo), self.hi) - self.lo) / span * r.height()
-        for v in range(int(self.lo), int(self.hi) + 1, 10):
+        step = 10 if span <= 100 else 20
+        for v in range(int(self.lo), int(self.hi) + 1, step):
             p.setPen(QtGui.QColor(T["grid"]))
             p.drawLine(QtCore.QPointF(r.left(), y(v)), QtCore.QPointF(r.right(), y(v)))
             p.setPen(QtGui.QColor(T["dim"]))
@@ -2368,17 +2567,89 @@ class RtaWidget(QtWidgets.QWidget):
             p.drawText(r, QtCore.Qt.AlignCenter, "Turn the meter ON to see the spectrum")
             return
         bw = r.width() / n
-        g = QtGui.QLinearGradient(0, r.bottom(), 0, r.top())
-        g.setColorAt(0, QtGui.QColor(T["accent"]).darker(130))
-        g.setColorAt(1, QtGui.QColor(T["accent"]).lighter(130))
-        for i, (lab, v) in enumerate(zip(self.labels, self.levels)):
-            x0 = r.left() + i * bw
-            p.fillRect(QtCore.QRectF(x0 + 1, y(v), bw - 2, r.bottom() - y(v)), g)
-            p.setPen(QtGui.QPen(QtGui.QColor(T["fg"]), 2))
-            p.drawLine(QtCore.QPointF(x0 + 1, y(self.peaks[i])), QtCore.QPointF(x0 + bw - 1, y(self.peaks[i])))
-            if i % 3 == 2 or n <= 12:
-                p.setPen(QtGui.QColor(T["dim"]))
-                p.drawText(QtCore.QRectF(x0 - 12, r.bottom() + 2, bw + 24, 14), QtCore.Qt.AlignCenter, lab)
+        cx = lambda i: r.left() + (i + 0.5) * bw
+        line = lambda vals: QtGui.QPolygonF([QtCore.QPointF(cx(i), y(v)) for i, v in enumerate(vals)])
+        acc, red = QtGui.QColor(T["accent"]), QtGui.QColor(T["red"])
+        fb = set(self.fb_now)
+        peaks = self.shown_peaks() if self.peak_mode != "Off" else None
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        if self.view == "Line":
+            pts = line(self.levels)
+            fill = QtGui.QPolygonF([QtCore.QPointF(cx(0), r.bottom())] + list(pts) + [QtCore.QPointF(cx(n - 1), r.bottom())])
+            g = QtGui.QLinearGradient(0, r.bottom(), 0, r.top())
+            c0, c1 = QtGui.QColor(acc), QtGui.QColor(acc)
+            c0.setAlpha(25); c1.setAlpha(110)
+            g.setColorAt(0, c0); g.setColorAt(1, c1)
+            p.setPen(QtCore.Qt.NoPen); p.setBrush(g); p.drawPolygon(fill)
+            p.setBrush(QtCore.Qt.NoBrush)
+            if peaks is not None:
+                p.setPen(QtGui.QPen(QtGui.QColor(T["dim"]), 1.2, QtCore.Qt.DashLine))
+                p.drawPolyline(line(peaks))
+            p.setPen(QtGui.QPen(acc.lighter(120), 2.4, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+            p.drawPolyline(pts)
+            for i in fb:
+                p.setPen(QtCore.Qt.NoPen); p.setBrush(red)
+                p.drawEllipse(QtCore.QPointF(cx(i), y(self.levels[i])), 4, 4)
+            p.setBrush(QtCore.Qt.NoBrush)
+        else:
+            g = QtGui.QLinearGradient(0, r.bottom(), 0, r.top())
+            g.setColorAt(0, acc.darker(130))
+            g.setColorAt(1, acc.lighter(130))
+            gap = 1 if bw >= 4 else 0
+            p.setRenderHint(QtGui.QPainter.Antialiasing, False)
+            for i, v in enumerate(self.levels):
+                x0 = r.left() + i * bw
+                p.fillRect(QtCore.QRectF(x0 + gap, y(v), bw - 2 * gap, r.bottom() - y(v)), red if i in fb else g)
+                if peaks is not None:
+                    p.setPen(QtGui.QPen(QtGui.QColor(T["fg"]), 2))
+                    p.drawLine(QtCore.QPointF(x0 + gap, y(peaks[i])), QtCore.QPointF(x0 + bw - gap, y(peaks[i])))
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+        tgt = self._target_curve()
+        if tgt is not None:
+            tc = QtGui.QColor(T["green"]); tc.setAlpha(200)
+            p.setPen(QtGui.QPen(tc, 2.0, QtCore.Qt.DashLine)); p.drawPolyline(line(tgt))
+        if self.ref is not None and len(self.ref) == n:
+            p.setPen(QtGui.QPen(QtGui.QColor(T["yellow"]), 1.8)); p.drawPolyline(line(self.ref))
+        p.setRenderHint(QtGui.QPainter.Antialiasing, False)
+        # legend for the overlays, top-left inside the plot
+        lx = r.left() + 6
+        for on, col, txt in ((self.ref is not None and len(self.ref) == n, T["yellow"], "Frozen"),
+                             (tgt is not None, T["green"], "Target")):
+            if on:
+                p.setPen(QtGui.QColor(col))
+                p.drawText(QtCore.QRectF(lx, r.top() + 2, 80, 14), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, "— " + txt)
+                lx += p.fontMetrics().horizontalAdvance("— " + txt) + 12
+        # feedback labels across the top
+        if fb:
+            bf = p.font(); bf.setBold(True); p.setFont(bf)
+            p.setPen(red)
+            for i in fb:
+                txt = "⚠ " + self.labels[i]
+                wdt = p.fontMetrics().horizontalAdvance(txt) + 4
+                x = min(max(cx(i) - wdt / 2, r.left()), r.right() - wdt)
+                p.drawText(QtCore.QRectF(x, r.top() + 16, wdt, 14), QtCore.Qt.AlignCenter, txt)
+            p.setFont(f)
+        # frequency labels: every 3rd band at 1/3, every band at 1/1, octave centres at 1/6 and 1/12
+        p.setPen(QtGui.QColor(T["dim"]))
+        if self.frac <= 3:
+            every = 1 if (self.frac == 1 or n <= 12) else 3
+            for i, lab in enumerate(self.labels):
+                if every == 1 or i % 3 == 2:
+                    p.drawText(QtCore.QRectF(cx(i) - bw / 2 - 12, r.bottom() + 2, bw + 24, 14), QtCore.Qt.AlignCenter, lab)
+        elif len(self.fc) == n and n > 1:
+            l0, l1 = math.log(self.fc[0]), math.log(self.fc[-1])
+            last = -1e9
+            for k, lab in enumerate(RTA_LABELS):
+                if k % 3 != 2:
+                    continue
+                fo = 1000 * 10 ** ((k - 17) / 10)
+                if not self.fc[0] <= fo <= self.fc[-1]:
+                    continue
+                x = cx(0) + (math.log(fo) - l0) / (l1 - l0) * (cx(n - 1) - cx(0))
+                if x - last < 30:
+                    continue
+                last = x
+                p.drawText(QtCore.QRectF(x - 20, r.bottom() + 2, 40, 14), QtCore.Qt.AlignCenter, lab)
 
 
 class SpectrogramWidget(QtWidgets.QWidget):
@@ -2980,30 +3251,112 @@ class RtaPanel(QtWidgets.QWidget):
         v.setContentsMargins(6, 6, 6, 6)
         row = QtWidgets.QHBoxLayout()
         self.w = QtWidgets.QComboBox(); self.w.addItems(["Z", "A", "C"]); self.w.setCurrentText(c["rta_weight"])
+        self.w.setToolTip("Z = flat (no weighting), A = like the ear at moderate levels, C = nearly flat, keeps the lows")
         self.sp = QtWidgets.QComboBox(); self.sp.addItems(["Fast", "Slow", "Leq"])
         self.sp.setCurrentText({"F": "Fast", "S": "Slow", "Leq": "Leq"}[c["rta_speed"]])
+        self.res = QtWidgets.QComboBox(); self.res.addItems(list(RTA_RES))
+        self.res.setCurrentText({b: k for k, b in RTA_RES.items()}.get(c.get("rta_res"), "1/3"))
+        self.vw = QtWidgets.QComboBox(); self.vw.addItems(["Bars", "Line"])
+        self.vw.setCurrentText(c.get("rta_view") if c.get("rta_view") in ("Bars", "Line") else "Bars")
+        self.sc = QtWidgets.QComboBox(); self.sc.addItems(RTA_SCALES)
+        self.sc.setCurrentText(c.get("rta_scale") if c.get("rta_scale") in RTA_SCALES else "Auto")
+        self.frz = QtWidgets.QPushButton("Freeze"); self.frz.setCheckable(True)
+        self.frz.setToolTip("Freeze the current trace as a yellow reference line. Click again to clear it.")
+        self.frz.toggled.connect(self._freeze)
         rst = QtWidgets.QPushButton("Reset"); rst.setToolTip("Reset peak hold and the Leq average")
         rst.clicked.connect(self.reset)
-        for w in (self.w, self.sp):
-            w.setMinimumWidth(70)
+        self.opt = QtWidgets.QToolButton(); self.opt.setText("Options ▾")
+        self.opt.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.opt.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; }")
+        self.opt.setToolTip("Peak hold, target curve and feedback flag")
+        self.opt.setMenu(self._options_menu(c))
+        for w in (self.w, self.sp, self.res, self.vw, self.sc):
+            w.setMinimumWidth(64)
         groups = [h_group(QtWidgets.QLabel(lab), wdg, InfoTip(GLOSSARY[key]))
-                  for lab, wdg, key in (("Weighting", self.w, "Weighting"), ("Speed", self.sp, "RTA speed"))]
+                  for lab, wdg, key in (("Weighting", self.w, "Weighting"), ("Speed", self.sp, "RTA speed"),
+                                        ("Resolution", self.res, "RTA res"), ("View", self.vw, "RTA view"),
+                                        ("Scale", self.sc, "RTA scale"))]
+        groups.append(h_group(self.frz, InfoTip(GLOSSARY["RTA freeze"])))
+        groups.append(h_group(self.opt, InfoTip(GLOSSARY["RTA options"])))
         row.addWidget(flow_row(*groups, rst, spacing=10), 1)
         row.addWidget(InfoTip(GLOSSARY["RTA"]), 0, QtCore.Qt.AlignTop)
         v.addLayout(row)
         self.rta = RtaWidget()
+        self.rta.view, self.rta.scale = self.vw.currentText(), self.sc.currentText()
+        self.rta.peak_mode, self.rta.target = c.get("rta_peak", "Falling"), c.get("rta_target", "Off")
+        self.rta.flag_fb, self.rta.frac = bool(c.get("rta_feedback", True)), RTA_RES[self.res.currentText()]
+        ref = c.get("rta_ref")
+        if isinstance(ref, dict) and ref.get("res") == self.rta.frac and ref.get("levels"):
+            self.rta.ref = np.array(ref["levels"], float)
+            self.frz.blockSignals(True); self.frz.setChecked(True); self.frz.blockSignals(False)
         v.addWidget(self.rta, 1)
         # the spectrogram is fed from here but lives in its own dock (SpectroPanel)
         self.spectro = SpectrogramWidget()
         self.spectro.top, self.spectro.range = c["spec_top"], c["spec_range"]
+        self._spec_scale = SteadyScale(min_top=50)
         self.w.currentTextChanged.connect(self._save)
         self.sp.currentTextChanged.connect(self._save)
+        self.res.currentTextChanged.connect(self._res)
+        self.vw.currentTextChanged.connect(self._view)
+        self.sc.currentTextChanged.connect(self._view)
         self.fs = None
+
+    def _options_menu(self, c):
+        m = QtWidgets.QMenu(self)
+        m.addSection("Peak hold")
+        self._peak_grp = QtGui.QActionGroup(m)
+        for name in ("Falling", "Hold", "Off"):
+            a = m.addAction(name); a.setCheckable(True); a.setChecked(c.get("rta_peak", "Falling") == name)
+            self._peak_grp.addAction(a)
+            a.triggered.connect(lambda _=False, n=name: self._set("rta_peak", n, "peak_mode"))
+        m.addSection("Target curve")
+        self._tgt_grp = QtGui.QActionGroup(m)
+        for name in ["Off"] + list(EQ_TARGETS):
+            a = m.addAction(name); a.setCheckable(True); a.setChecked(c.get("rta_target", "Off") == name)
+            self._tgt_grp.addAction(a)
+            a.triggered.connect(lambda _=False, n=name: self._set("rta_target", n, "target"))
+        m.addSeparator()
+        a = m.addAction("Flag feedback"); a.setCheckable(True); a.setChecked(bool(c.get("rta_feedback", True)))
+        a.toggled.connect(lambda on: self._set("rta_feedback", bool(on), "flag_fb"))
+        return m
+
+    def _set(self, key, val, attr):
+        self.main.cfg[key] = val
+        setattr(self.rta, attr, val)
+        if attr == "target":
+            self.rta._anchor = None
+        if attr == "peak_mode":
+            self.rta.reset_peaks()
+        self.rta.update()
 
     def _save(self):
         self.main.cfg["rta_weight"] = self.w.currentText()
         self.main.cfg["rta_speed"] = {"Fast": "F", "Slow": "S", "Leq": "Leq"}[self.sp.currentText()]
         self.rta.reset_peaks()
+
+    def _view(self):
+        self.main.cfg["rta_view"] = self.vw.currentText()
+        self.main.cfg["rta_scale"] = self.sc.currentText()
+        self.rta.set_view(self.vw.currentText())
+        self.rta.set_scale(self.sc.currentText())
+
+    def _res(self):
+        self.main.cfg["rta_res"] = self.rta.frac = RTA_RES[self.res.currentText()]
+        self.frz.setChecked(False)          # a reference from another resolution doesn't line up
+        self.rta.reset_peaks()
+        self.rta.update()
+
+    def _freeze(self, on):
+        if on and len(self.rta.levels):
+            self.rta.ref = np.array(self.rta.levels, float)
+            self.main.cfg["rta_ref"] = dict(res=self.rta.frac, levels=[round(float(x), 2) for x in self.rta.ref])
+        else:
+            self.rta.ref = None
+            self.main.cfg["rta_ref"] = None
+            if on:                           # nothing to freeze yet (meter off)
+                self.frz.blockSignals(True); self.frz.setChecked(False); self.frz.blockSignals(False)
+        self.rta._anchor = None
+        self.rta.update()
 
     def reset(self):
         self.rta.reset_peaks()
@@ -3025,8 +3378,9 @@ class RtaPanel(QtWidgets.QWidget):
             if e is not None:
                 e.rta, e.tap = None, None
             return
-        if e.rta is None:
-            e.rta = ThirdOctaveBank(e.fs)
+        c = self.main.cfg
+        if e.rta is None or e.rta.frac != c["rta_res"]:
+            e.rta = OctaveBank(e.fs, c["rta_res"])
             self.rta.reset_peaks()
         want_tap = spec_on
         if want_tap and e.tap is None:
@@ -3040,11 +3394,12 @@ class RtaPanel(QtWidgets.QWidget):
         ms = e.rta.levels(c["rta_speed"])
         lv = 10 * np.log10(np.maximum(ms, 1e-20)) + e.offset + weighting_db(c["rta_weight"], e.rta.fc)
         if rta_on:
-            self.rta.set_data(e.rta.labels, lv)
+            self.rta.set_data(e.rta.labels, lv, e.rta.fc)
         if e.tap:
             blocks, e.tap[:] = list(e.tap), []
             top = float(np.nanmax(lv)) if len(lv) else 100
-            self.spectro.top = 10 * math.ceil((top + 5) / 10)
+            top += 10 * math.log10(c["rta_res"] / 3)                 # narrower bands read lower
+            self.spectro.top = self._spec_scale.update(top - 3)[1]   # steady: no colour jumps every frame
             self.spectro.feed(blocks, e.offset)
 
 
