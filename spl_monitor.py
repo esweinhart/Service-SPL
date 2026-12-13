@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.9"
+APP_VERSION = "2.3.10"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -1091,11 +1091,72 @@ class DialogCover(QtWidgets.QWidget):
         ev.accept()
 
 
+class _CardWatch(QtCore.QObject):
+    """Ends a card's local event loop if the dialog is hidden or deleted without done() being called."""
+    def __init__(self, loop):
+        super().__init__(loop)
+        self.loop = loop
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t == QtCore.QEvent.DeferredDelete or (t == QtCore.QEvent.Hide and obj.isHidden()):
+            self.loop.quit()
+        return False
+
+
+def _run_card(dlg):
+    """Run an in-window dialog card until it closes and return its result.
+    Not QDialog.exec(): that marks the card application-modal and spins a modal 'dialog' event loop,
+    which on macOS can pull a full-screen window out of its Space (the window vanishes and you see
+    the desktop). The dimmed cover already blocks clicks on the rest of the window."""
+    loop = QtCore.QEventLoop()
+    watch = _CardWatch(loop)
+    dlg.setAttribute(QtCore.Qt.WA_ShowModal, False)
+    dlg.setWindowModality(QtCore.Qt.NonModal)
+    dlg.setResult(0)
+    dlg.finished.connect(loop.quit)
+    dlg.installEventFilter(watch)
+    try:
+        dlg.show()
+        if dlg.isVisible():
+            loop.exec()
+    finally:
+        try:
+            dlg.removeEventFilter(watch)
+            dlg.finished.disconnect(loop.quit)
+        except (RuntimeError, TypeError):
+            pass
+    try:
+        return dlg.result()
+    except RuntimeError:
+        return 0
+
+
+def keep_in_fullscreen_space(w):
+    """macOS: let a separate window (file picker, fallback dialog) open on top of a full-screen main
+    window instead of in another Space, which hides the full-screen window."""
+    if sys.platform != "darwin" or HOST is None or not HOST.isFullScreen():
+        return
+    try:
+        import objc
+        from AppKit import (NSWindowCollectionBehaviorFullScreenAuxiliary,
+                            NSWindowCollectionBehaviorMoveToActiveSpace)
+        view = objc.objc_object(c_void_p=int(w.winId()))
+        win = view.window()
+        if win is not None:
+            win.setCollectionBehavior_(win.collectionBehavior() | NSWindowCollectionBehaviorFullScreenAuxiliary
+                                       | NSWindowCollectionBehaviorMoveToActiveSpace)
+    except Exception:
+        pass
+
+
 def exec_in_window(dlg):
     """Run a dialog as a card inside the main window instead of a separate window.
     Falls back to a normal window when the main window isn't showing (e.g. in Mini mode)."""
     host = HOST
     if host is None or not host.isVisible() or host.isMinimized() or dlg is host:
+        dlg.winId()                        # make the native window now so it can join a full-screen Space
+        keep_in_fullscreen_space(dlg)
         return dlg.exec()
     parent, flags = dlg.parentWidget(), dlg.windowFlags()
     cover = DialogCover(host, dlg)
@@ -1104,6 +1165,11 @@ def exec_in_window(dlg):
     if lay is not None:        # never squash the fields below their normal size: the card scrolls instead
         dlg.setMinimumSize(dlg.minimumSize().expandedTo(lay.totalMinimumSize()))
     cover.scroll.setWidget(dlg)
+    if _crash_fh and host.isFullScreen():       # breadcrumb in case a full-screen pop-up misbehaves again
+        try:
+            _crash_fh.write(f"{datetime.datetime.now():%H:%M:%S} full-screen pop-up: {dlg.windowTitle()!r}\n")
+        except Exception:
+            pass
     cover.place()
     cover.show(); cover.raise_()
     host._covers = getattr(host, "_covers", 0) + 1
@@ -1115,7 +1181,7 @@ def exec_in_window(dlg):
         pass
     dlg.setFocus()
     try:
-        return dlg.exec()
+        return _run_card(dlg)
     finally:
         host._covers -= 1
         if host._covers <= 0:
