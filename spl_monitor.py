@@ -6308,14 +6308,21 @@ compromise elsewhere. Check 2-3 seats and favour the middle of the room.</p>
 <p><b>Echo / comb check</b> (bottom) looks at the last seat you measured for strong late copies of the sound
 (a reflection off the stage lip, a wall or a delayed speaker). Those make the regular, comb-like dips.</p>""",
     "map": """<h3>Seat map</h3>
-<p>A bird's-eye view of the room with the stage at the top. Click a square to pick where the mic is before
-you press <b>Measure this seat</b>; the result lands there.</p>
-<ol><li>Set rows and columns to roughly match your seating.</li>
-<li>Click the square where the mic stands, then measure. Repeat around the room.</li>
-<li>Pick what to colour by: <b>level</b> (coverage: within ±3 dB of the mix position is great),
-<b>speech clarity (STI)</b>, <b>reverb</b> or <b>bass</b>.</li></ol>
-<p>Patterns jump out: a quiet back corner (needs a fill or re-aim), loud front rows (speakers aimed too low),
-boomy seats along the walls.</p>""",
+<p>A bird's-eye view of the room with the stage at the top. Click the pew end or seat where the mic is before
+you press <b>Measure this seat</b>; the result lands there and the seat gets its name.</p>
+<h4>Make a map of your room (once)</h4>
+<ol><li>Press <b>＋ New room…</b> and name it (Sanctuary, Chapel…). Start from the example church or an empty room.</li>
+<li>Press <b>🖼 Photo / floor plan…</b> and pick a picture of the room. A fire-exit floor plan or a photo from the
+balcony works best; any photo helps you place things. It's kept small, in ServiceSPL's settings folder on this
+computer, so the app doesn't grow.</li>
+<li>In <b>Edit layout</b>, drag boxes for the <b>Stage</b>, each block of <b>Pews / chairs</b> (it asks how many rows)
+and the <b>Mix position</b>; click to drop <b>Speakers</b>, <b>Subs</b> and <b>Fills</b>. <b>Move</b> drags things;
+right-click deletes. Set the width and depth (one pace ≈ 2.5 ft).</li>
+<li>Press <b>Done editing</b>. Volunteers now just pick the room and click where they're standing.</li></ol>
+<h4>Reading it</h4>
+<p>Colour by <b>level</b> (coverage: within ±3 dB of the mix position is great), <b>speech clarity (STI)</b>,
+<b>reverb</b> or <b>bass</b>. Patterns jump out: a quiet back corner (needs a fill or re-aim), loud front rows
+(speakers aimed too low), boomy seats along the walls.</p>""",
 }
 
 
@@ -6499,61 +6506,286 @@ class StiScale(QtWidgets.QWidget):
             p.drawText(QtCore.QRectF(X(v) - 60, 0, 120, 16), QtCore.Qt.AlignCenter, lab)
 
 
+# Room layouts for the seat map: sizes in feet, x across the room, y from the stage wall to the back.
+# Item types: stage, pews (a block of rows; each row split into `parts` clickable spots), seat (one spot),
+# speaker / sub / fill (drawn, not clickable), mix (the mix position: clickable), area (a shaded zone),
+# label (text only).
+ROOM_LAYOUTS = {
+    "Example church": {
+        "width": 64, "depth": 96,
+        "items": [
+            {"type": "stage", "x": 8, "y": 0, "w": 48, "h": 18, "label": "Stage"},
+            {"type": "speaker", "x": 9, "y": 19, "label": "Main L"},
+            {"type": "speaker", "x": 55, "y": 19, "label": "Main R"},
+            {"type": "sub", "x": 32, "y": 19, "label": "Sub"},
+            {"type": "fill", "x": 22, "y": 19, "label": "Front fill"},
+            {"type": "fill", "x": 42, "y": 19, "label": "Front fill"},
+            {"type": "pews", "id": "L", "label": "Left", "x": 4, "y": 28, "w": 24, "rows": 12, "pitch": 4.2,
+             "parts": 2},
+            {"type": "pews", "id": "R", "label": "Right", "x": 36, "y": 28, "w": 24, "rows": 12, "pitch": 4.2,
+             "parts": 2},
+            {"type": "label", "x": 32, "y": 50, "label": "Aisle"},
+            {"type": "mix", "x": 27, "y": 82, "w": 10, "h": 6, "label": "Mix position"},
+            {"type": "area", "x": 0, "y": 80, "w": 64, "h": 16, "label": "Under balcony"},
+            {"type": "speaker", "x": 10, "y": 79, "label": "Delay L"},
+            {"type": "speaker", "x": 54, "y": 79, "label": "Delay R"},
+        ],
+    },
+}
+GRID_LAYOUT = "Simple grid"
+PART_NAMES = {1: [""], 2: ["left", "right"], 3: ["left", "center", "right"], 4: ["far left", "left", "right", "far right"]}
+
+
+def layout_spots(lay):
+    """Clickable spots of a layout: [(key, label, (x, y, w, h) in feet)]."""
+    out = []
+    for it in lay.get("items", []):
+        t = it.get("type")
+        if t == "pews":
+            n, parts = int(it.get("rows", 1)), max(1, int(it.get("parts", 1)))
+            names = PART_NAMES.get(parts, [str(i + 1) for i in range(parts)])
+            ph = it.get("pitch", 3.0)
+            for r in range(n):
+                y = it["y"] + r * ph
+                for j in range(parts):
+                    w = it["w"] / parts
+                    lab = f"{it.get('label', '')} pew {r + 1}{(' ' + names[j]) if names[j] else ''}".strip()
+                    out.append((f"{it.get('id', it.get('label', 'P'))}{r + 1}.{j}", lab,
+                                (it["x"] + j * w, y, w, ph * 0.72)))
+        elif t in ("seat", "mix"):
+            out.append((it.get("id", it.get("label", "seat")), it.get("label", "Seat"),
+                        (it["x"], it["y"], it.get("w", 3), it.get("h", 3))))
+    return out
+
+
 class SeatMap(QtWidgets.QWidget):
-    """Bird's-eye seating grid. Click a square to say where the mic is; measured seats are coloured."""
-    seatClicked = QtCore.Signal(int, int)
+    """Bird's-eye seating plan: a simple grid, or a drawn room layout (stage, pews, speakers, mix position).
+    Click a spot to say where the mic is; measured spots are coloured by the chosen metric."""
+    seatClicked = QtCore.Signal(str, str)        # key, label
+    itemDrawn = QtCore.Signal(str, float, float, float, float)     # type, x, y, w, h (feet): edit mode
+    itemDelete = QtCore.Signal(int)                                 # index into layout["items"]
+    itemMoved = QtCore.Signal()
+    RECT_TYPES = ("stage", "pews", "area", "mix", "seat")
+    POINT_TYPES = ("speaker", "sub", "fill", "label")
 
     def __init__(self):
         super().__init__()
         self.rows, self.cols = 8, 10
+        self.layout_data = None                   # None = simple grid
+        self.backdrop = None                      # QImage under the layout (a photo or floor plan)
+        self.edit_tool = None                     # None = measure mode; "move" or an item type = edit mode
+        self._drag = None
         self.sel = None
-        self.values = {}            # (r, c) -> (text, colour, name)
-        self.setMinimumHeight(240)
+        self.values = {}            # key -> (text, colour, name)
+        self.setMinimumHeight(260)
+        self.setMouseTracking(True)
         self.setCursor(QtCore.Qt.PointingHandCursor)
 
-    def geom(self):
+    # ---- geometry
+    def _grid_geom(self):
         r = QtCore.QRectF(self.rect().adjusted(10, 34, -10, -8))
-        cw, ch = r.width() / self.cols, r.height() / self.rows
-        return r, cw, ch
+        return r, r.width() / self.cols, r.height() / self.rows
+
+    def _scale(self):
+        lay = self.layout_data
+        W, D = float(lay.get("width", 60)), float(lay.get("depth", 90))
+        area = QtCore.QRectF(self.rect().adjusted(8, 8, -8, -8))
+        k = min(area.width() / W, area.height() / D)
+        ox = area.left() + (area.width() - W * k) / 2
+        oy = area.top() + (area.height() - D * k) / 2
+        return k, ox, oy, W, D
+
+    def _rect(self, x, y, w, h):
+        k, ox, oy, _, _ = self._scale()
+        return QtCore.QRectF(ox + x * k, oy + y * k, w * k, h * k)
+
+    def to_ft(self, pt):
+        k, ox, oy, W, D = self._scale()
+        return min(max((pt.x() - ox) / k, 0), W), min(max((pt.y() - oy) / k, 0), D)
+
+    @staticmethod
+    def item_box(it):
+        """Bounding box of a layout item in feet."""
+        t = it.get("type")
+        if t == "pews":
+            return it["x"], it["y"], it["w"], it.get("rows", 1) * it.get("pitch", 3.0)
+        if t in SeatMap.POINT_TYPES:
+            return it["x"] - 2.5, it["y"] - 2.5, 5, 5
+        return it["x"], it["y"], it.get("w", 3), it.get("h", 3)
+
+    def _item_at(self, pt):
+        items = (self.layout_data or {}).get("items", [])
+        x, y = self.to_ft(pt)
+        best = None
+        for i, it in enumerate(items):
+            bx, by, bw, bh = self.item_box(it)
+            if bx <= x <= bx + bw and by <= y <= by + bh:
+                if best is None or bw * bh < best[1]:          # the smallest item under the pointer wins
+                    best = (i, bw * bh)
+        return None if best is None else best[0]
+
+    def spots(self):
+        """[(key, label, QRectF)] in widget coordinates."""
+        if self.layout_data is None:
+            r, cw, ch = self._grid_geom()
+            return [(f"g:{rr},{cc}", f"Row {rr + 1} seat {cc + 1}",
+                     QtCore.QRectF(r.left() + cc * cw + 2, r.top() + rr * ch + 2, cw - 4, ch - 4))
+                    for rr in range(self.rows) for cc in range(self.cols)]
+        return [(k, lab, self._rect(*xywh)) for k, lab, xywh in layout_spots(self.layout_data)]
+
+    def _hit(self, pt):
+        for key, lab, rect in self.spots():
+            if rect.contains(pt):
+                return key, lab
+        return None
 
     def mousePressEvent(self, ev):
-        r, cw, ch = self.geom()
         pt = ev.position()
-        if r.contains(pt):
-            rr, cc = int((pt.y() - r.top()) // ch), int((pt.x() - r.left()) // cw)
-            self.sel = (rr, cc)
-            self.seatClicked.emit(rr, cc)
+        if self.edit_tool and self.layout_data is not None:
+            if ev.button() == QtCore.Qt.RightButton:
+                i = self._item_at(pt)
+                if i is not None:
+                    self.itemDelete.emit(i)
+                return
+            if self.edit_tool == "move":
+                i = self._item_at(pt)
+                if i is not None:
+                    it = self.layout_data["items"][i]
+                    x, y = self.to_ft(pt)
+                    self._drag = ("move", i, x - it["x"], y - it["y"])
+                return
+            x, y = self.to_ft(pt)
+            if self.edit_tool in self.POINT_TYPES:
+                self.itemDrawn.emit(self.edit_tool, x, y, 0, 0)
+            else:
+                self._drag = ("draw", x, y, x, y)
+            return
+        h = self._hit(pt)
+        if h:
+            self.sel = h[0]
+            self.seatClicked.emit(*h)
             self.update()
 
+    def mouseReleaseEvent(self, ev):
+        d, self._drag = self._drag, None
+        if not d:
+            return
+        if d[0] == "draw":
+            x0, y0, x1, y1 = d[1], d[2], *self.to_ft(ev.position())
+            x, y, w, h = min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)
+            if w < 1.5 or h < 1.5:                       # a click, not a drag: a sensible default size
+                w, h = {"stage": (30, 12), "pews": (20, 30), "area": (30, 15), "mix": (8, 5)}.get(self.edit_tool, (4, 4))
+                x, y = x0 - w / 2, y0 - h / 2
+            self.itemDrawn.emit(self.edit_tool, round(x, 1), round(y, 1), round(w, 1), round(h, 1))
+        else:
+            self.itemMoved.emit()
+        self.update()
+
+    def mouseMoveEvent(self, ev):
+        if self._drag:
+            if self._drag[0] == "draw":
+                self._drag = ("draw", self._drag[1], self._drag[2], *self.to_ft(ev.position()))
+            else:
+                _, i, dx, dy = self._drag
+                x, y = self.to_ft(ev.position())
+                it = self.layout_data["items"][i]
+                it["x"], it["y"] = round(x - dx, 1), round(y - dy, 1)
+            self.update()
+            return
+        if self.edit_tool:
+            self.setToolTip("Drag to move · right-click to delete" if self.edit_tool == "move" else
+                            "Click or drag to place · right-click an item to delete it")
+            return
+        h = self._hit(ev.position())
+        v = self.values.get(h[0]) if h else None
+        self.setToolTip(f"{h[1]}" + (f"\n{v[2]}: {v[0]}" if v else "") if h else "")
+
+    # ---- painting
     def paintEvent(self, _):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing)
         f = p.font(); f.setPointSize(8); p.setFont(f)
-        stage = QtCore.QRectF(self.width() * 0.2, 4, self.width() * 0.6, 22)
-        p.setBrush(QtGui.QColor(T["btn"])); p.setPen(QtGui.QColor(T["btn_border"]))
-        p.drawRoundedRect(stage, 6, 6)
-        p.setPen(QtGui.QColor(T["dim"]))
-        p.drawText(stage, QtCore.Qt.AlignCenter, "STAGE")
-        r, cw, ch = self.geom()
-        for rr in range(self.rows):
-            for cc in range(self.cols):
-                cell = QtCore.QRectF(r.left() + cc * cw + 2, r.top() + rr * ch + 2, cw - 4, ch - 4)
-                v = self.values.get((rr, cc))
-                if v:
-                    p.setBrush(QtGui.QColor(v[1])); p.setPen(QtCore.Qt.NoPen)
+        if self.layout_data is None:
+            stage = QtCore.QRectF(self.width() * 0.2, 4, self.width() * 0.6, 22)
+            p.setBrush(QtGui.QColor(T["btn"])); p.setPen(QtGui.QColor(T["btn_border"]))
+            p.drawRoundedRect(stage, 6, 6)
+            p.setPen(QtGui.QColor(T["dim"]))
+            p.drawText(stage, QtCore.Qt.AlignCenter, "STAGE")
+        else:
+            self._paint_layout(p)
+        for key, lab, cell in self.spots():
+            v = self.values.get(key)
+            p.setPen(QtCore.Qt.NoPen)
+            empty = QtGui.QColor(T["track"])
+            if self.backdrop is not None and self.layout_data is not None:
+                empty.setAlpha(110)                  # let the photo / floor plan show through
+            p.setBrush(QtGui.QColor(v[1]) if v else empty)
+            p.drawRoundedRect(cell, 3, 3)
+            if self.layout_data is not None and not v:
+                p.setPen(QtGui.QPen(QtGui.QColor(T["grid"]), 1)); p.setBrush(QtCore.Qt.NoBrush)
+                p.drawRoundedRect(cell, 3, 3)
+            if v:
+                p.setPen(QtGui.QColor("#101418"))
+                fb = p.font(); fb.setBold(True); p.setFont(fb)
+                p.drawText(cell, QtCore.Qt.AlignCenter, v[0])
+                fb.setBold(False); p.setFont(fb)
+            if self.sel == key:
+                p.setBrush(QtCore.Qt.NoBrush)
+                p.setPen(QtGui.QPen(QtGui.QColor(T["accent"]), 3))
+                p.drawRoundedRect(cell.adjusted(-1, -1, 1, 1), 4, 4)
+                if not v:
+                    p.drawText(cell, QtCore.Qt.AlignCenter, "🎤")
+
+    def _paint_layout(self, p):
+        k, ox, oy, W, D = self._scale()
+        room = QtCore.QRectF(ox, oy, W * k, D * k)
+        p.setPen(QtGui.QPen(QtGui.QColor(T["btn_border"]), 2)); p.setBrush(QtGui.QColor(T["bg"]))
+        p.drawRect(room)
+        if self.backdrop is not None and not self.backdrop.isNull():
+            p.setOpacity(0.55 if self.edit_tool else 0.35)
+            p.drawImage(room, self.backdrop)
+            p.setOpacity(1.0)
+        if self._drag and self._drag[0] == "draw":
+            _, x0, y0, x1, y1 = self._drag
+            p.setPen(QtGui.QPen(QtGui.QColor(T["accent"]), 2, QtCore.Qt.DashLine)); p.setBrush(QtCore.Qt.NoBrush)
+            p.drawRect(self._rect(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)))
+        dim = QtGui.QColor(T["dim"])
+        for it in self.layout_data.get("items", []):
+            t = it.get("type")
+            if t == "area":
+                c = QtGui.QColor(T["accent"]); c.setAlpha(22)
+                r = self._rect(it["x"], it["y"], it["w"], it["h"])
+                p.fillRect(r, c)
+                p.setPen(dim)
+                p.drawText(r.adjusted(4, 2, -4, -2), QtCore.Qt.AlignLeft | QtCore.Qt.AlignBottom, it.get("label", ""))
+            elif t == "stage":
+                r = self._rect(it["x"], it["y"], it["w"], it["h"])
+                p.setBrush(QtGui.QColor(T["btn"])); p.setPen(QtGui.QColor(T["btn_border"]))
+                p.drawRoundedRect(r, 6, 6)
+                p.setPen(dim)
+                p.drawText(r, QtCore.Qt.AlignCenter, it.get("label", "Stage").upper())
+            elif t == "pews":
+                p.setPen(dim)
+                p.drawText(self._rect(it["x"], it["y"] - 4, it["w"], 4), QtCore.Qt.AlignCenter, it.get("label", ""))
+            elif t == "label":
+                p.setPen(dim)
+                c = self._rect(it["x"], it["y"], 0, 0).topLeft()
+                p.drawText(QtCore.QRectF(c.x() - 60, c.y() - 8, 120, 16), QtCore.Qt.AlignCenter, it.get("label", ""))
+            elif t in ("speaker", "sub", "fill"):
+                c = self._rect(it["x"], it["y"], 0, 0).topLeft()
+                s = max(5.0, k * (2.2 if t == "sub" else 1.6))
+                col = QtGui.QColor({"speaker": T["accent"], "sub": "#b07cf0", "fill": "#3fc1c9"}[t])
+                p.setBrush(col); p.setPen(QtCore.Qt.NoPen)
+                if t == "sub":
+                    p.drawRoundedRect(QtCore.QRectF(c.x() - s, c.y() - s * 0.6, 2 * s, 1.2 * s), 2, 2)
                 else:
-                    p.setBrush(QtGui.QColor(T["track"])); p.setPen(QtCore.Qt.NoPen)
-                p.drawRoundedRect(cell, 4, 4)
-                if v:
-                    p.setPen(QtGui.QColor("#101418"))
-                    fb = p.font(); fb.setBold(True); p.setFont(fb)
-                    p.drawText(cell, QtCore.Qt.AlignCenter, v[0])
-                    fb.setBold(False); p.setFont(fb)
-                if self.sel == (rr, cc):
-                    p.setBrush(QtCore.Qt.NoBrush)
-                    p.setPen(QtGui.QPen(QtGui.QColor(T["accent"]), 3))
-                    p.drawRoundedRect(cell.adjusted(-1, -1, 1, 1), 5, 5)
-                    p.drawText(cell, QtCore.Qt.AlignHCenter | QtCore.Qt.AlignBottom, "🎤" if not v else "")
+                    tri = QtGui.QPolygonF([QtCore.QPointF(c.x() - s, c.y() - s * 0.6),
+                                           QtCore.QPointF(c.x() + s, c.y() - s * 0.6),
+                                           QtCore.QPointF(c.x(), c.y() + s * 0.8)])
+                    p.drawPolygon(tri)
+                p.setPen(dim)
+                p.drawText(QtCore.QRectF(c.x() - 50, c.y() + s * 0.8, 100, 14), QtCore.Qt.AlignCenter,
+                           it.get("label", ""))
 
 
 class RoomPanel(QtWidgets.QWidget):
@@ -6807,6 +7039,9 @@ class RoomPanel(QtWidgets.QWidget):
     def _tab_map(self):
         lay = self._howto_tab("Seat map", "map")
         row = QtWidgets.QHBoxLayout()
+        self.map_room = QtWidgets.QComboBox()
+        self.map_room.setToolTip("Which room's seating plan to show and measure in")
+        self.map_room.currentTextChanged.connect(self.set_layout)
         self.map_metric = QtWidgets.QComboBox()
         self.map_metric.addItems(["Level vs. mix position", "Speech clarity (STI)", "Reverb time (mid)", "Bass vs. mids"])
         self.map_metric.currentIndexChanged.connect(self.refresh_map)
@@ -6814,22 +7049,265 @@ class RoomPanel(QtWidgets.QWidget):
         self.map_cols = QtWidgets.QSpinBox(); self.map_cols.setRange(2, 30); self.map_cols.setValue(self.rc.get("cols", 10))
         for sb in (self.map_rows, self.map_cols):
             sb.valueChanged.connect(self.refresh_map)
-        row.addWidget(QtWidgets.QLabel("Colour by")); row.addWidget(self.map_metric, 1)
-        row.addWidget(QtWidgets.QLabel("Rows")); row.addWidget(self.map_rows)
-        row.addWidget(QtWidgets.QLabel("Columns")); row.addWidget(self.map_cols)
+        row.addWidget(QtWidgets.QLabel("Room")); row.addWidget(self.map_room, 2)
+        row.addWidget(QtWidgets.QLabel("Colour by")); row.addWidget(self.map_metric, 2)
+        self.grid_box = QtWidgets.QWidget()
+        gb = QtWidgets.QHBoxLayout(self.grid_box); gb.setContentsMargins(0, 0, 0, 0)
+        gb.addWidget(QtWidgets.QLabel("Rows")); gb.addWidget(self.map_rows)
+        gb.addWidget(QtWidgets.QLabel("Columns")); gb.addWidget(self.map_cols)
+        row.addWidget(self.grid_box)
         lay.addLayout(row)
+        # room-layout tools: new room, photo / floor plan backdrop, edit mode with item palette
+        r2 = QtWidgets.QHBoxLayout()
+        new = QtWidgets.QPushButton("＋ New room…"); new.clicked.connect(self.new_room)
+        self.photo_btn = QtWidgets.QPushButton("🖼  Photo / floor plan…"); self.photo_btn.clicked.connect(self.load_backdrop)
+        self.edit_btn = QtWidgets.QPushButton("✎  Edit layout"); self.edit_btn.setCheckable(True)
+        self.edit_btn.toggled.connect(self.toggle_edit)
+        self.del_room_btn = QtWidgets.QPushButton("Delete room"); self.del_room_btn.clicked.connect(self.delete_room)
+        for w in (new, self.photo_btn, self.edit_btn, self.del_room_btn):
+            r2.addWidget(w)
+        r2.addStretch()
+        lay.addLayout(r2)
+        self.edit_bar = QtWidgets.QWidget()
+        eb = FlowLayout(self.edit_bar)          # wraps onto a second line in a narrow window
+        self.tool_grp = QtWidgets.QButtonGroup(self)
+        for key, text, tip in (("move", "✥ Move", "Drag things around. Right-click deletes."),
+                               ("stage", "Stage", "Drag a box where the stage is"),
+                               ("pews", "Pews / chairs", "Drag a box over a block of pews or chair rows"),
+                               ("mix", "Mix position", "Drag a box where the sound desk is"),
+                               ("seat", "Single seat", "Click a spot you want to measure (a balcony seat, a corner)"),
+                               ("speaker", "Speaker", "Click where a main or delay speaker hangs"),
+                               ("sub", "Sub", "Click where a subwoofer sits"),
+                               ("fill", "Fill", "Click where a front fill or side fill is"),
+                               ("area", "Zone", "Drag a shaded zone (balcony, overflow, lobby)"),
+                               ("label", "Text", "Click to add a label (Aisle, Balcony, Door)")):
+            b = QtWidgets.QPushButton(text); b.setCheckable(True); b.setToolTip(tip)
+            b.setProperty("tool", key)
+            self.tool_grp.addButton(b)
+            eb.addWidget(b)
+        self.tool_grp.buttonClicked.connect(lambda b: setattr(self.map, "edit_tool", b.property("tool")))
+        self.room_w = QtWidgets.QDoubleSpinBox(); self.room_w.setRange(10, 500); self.room_w.setSuffix(" ft wide")
+        self.room_d = QtWidgets.QDoubleSpinBox(); self.room_d.setRange(10, 500); self.room_d.setSuffix(" ft deep")
+        for sb in (self.room_w, self.room_d):
+            sb.setDecimals(0)
+            sb.valueChanged.connect(self.room_size_changed)
+        eb.addWidget(self.room_w); eb.addWidget(self.room_d)
+        lay.addWidget(self.edit_bar)
+        self.edit_bar.hide()
         self.map = SeatMap()
         self.map.seatClicked.connect(self.place_seat)
+        self.map.itemDrawn.connect(self.add_layout_item)
+        self.map.itemDelete.connect(self.delete_layout_item)
+        self.map.itemMoved.connect(self.save_layouts)
         lay.addWidget(self.map, 1)
         self.map_tips = self._tips_label()
         lay.addWidget(self.map_tips)
+        self.fill_rooms(self.rc.get("layout", "Example church"))
+
+    # ---------- room layouts
+    def user_layouts(self):
+        return self.rc.setdefault("layouts", {})
+
+    def all_layouts(self):
+        d = dict(ROOM_LAYOUTS)
+        d.update(self.user_layouts())
+        return d
+
+    def fill_rooms(self, want=None):
+        self.map_room.blockSignals(True)
+        self.map_room.clear()
+        self.map_room.addItems(list(self.user_layouts()) + list(ROOM_LAYOUTS) + [GRID_LAYOUT])
+        i = self.map_room.findText(want or "")
+        self.map_room.setCurrentIndex(i if i >= 0 else 0)
+        self.map_room.blockSignals(False)
+        self.set_layout(self.map_room.currentText())
+
+    def cur_layout_name(self):
+        return self.map_room.currentText() or GRID_LAYOUT
+
+    def set_layout(self, name):
+        self.rc["layout"] = name
+        lay = self.all_layouts().get(name)
+        mine = name in self.user_layouts()
+        self.map.layout_data = lay
+        self.map.backdrop = None
+        if lay and lay.get("backdrop"):
+            img = QtGui.QImage(os.path.join(CFG_DIR, "rooms", lay["backdrop"]))
+            self.map.backdrop = None if img.isNull() else img
+        self.grid_box.setVisible(lay is None)
+        for w in (self.photo_btn, self.edit_btn, self.del_room_btn):
+            w.setEnabled(mine)
+            w.setToolTip("" if mine else "Built-in rooms can't be changed: press ＋ New room… to make your own")
+        if not mine and self.edit_btn.isChecked():
+            self.edit_btn.setChecked(False)
+        if lay:
+            for sb, k in ((self.room_w, "width"), (self.room_d, "depth")):
+                sb.blockSignals(True); sb.setValue(lay.get(k, 60)); sb.blockSignals(False)
+        self.map.sel = None
+        self.cur_pos = None
+        self.seat_pos.setText("Map: not placed")
+        self.refresh_map()
+
+    def save_layouts(self):
+        self.rc["layouts"] = self.user_layouts()
+        self.main.save_cfg()
+        self.refresh_map()
+
+    def new_room(self):
+        names = list(self.user_layouts())
+        name = get_text(self, "New room", "Room name (e.g. Sanctuary, Chapel, Youth room):",
+                        f"Room {len(names) + 1}")
+        if not name:
+            return
+        name = name.strip()[:40]
+        if name in self.all_layouts():
+            message(self, "warn", APP_NAME, "There's already a room with that name.")
+            return
+        start = ask_box(self, "New room", "Start from the example church layout (then move things around), "
+                                          "or from an empty room?",
+                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
+        base = copy.deepcopy(ROOM_LAYOUTS["Example church"]) if start == QtWidgets.QMessageBox.Yes else \
+            {"width": 60, "depth": 90, "items": []}
+        self.user_layouts()[name] = base
+        self.save_layouts()
+        self.fill_rooms(name)
+        self.edit_btn.setChecked(True)
+
+    def delete_room(self):
+        name = self.cur_layout_name()
+        if name not in self.user_layouts():
+            return
+        if not ask_yes(self, APP_NAME, f"Delete the room “{name}”? Its measured seats stay in the list.",
+                       default_yes=False):
+            return
+        lay = self.user_layouts().pop(name)
+        if lay.get("backdrop"):
+            try:
+                os.remove(os.path.join(CFG_DIR, "rooms", lay["backdrop"]))
+            except OSError:
+                pass
+        self.save_layouts()
+        self.fill_rooms()
+
+    def load_backdrop(self):
+        name = self.cur_layout_name()
+        lay = self.user_layouts().get(name)
+        if lay is None:
+            return
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Photo or floor plan of the room", os.path.expanduser("~"),
+                                                        "Images (*.png *.jpg *.jpeg *.heic *.bmp *.gif *.webp)")
+        if not path:
+            return
+        img = QtGui.QImage(path)
+        if img.isNull():
+            message(self, "warn", APP_NAME, "Couldn't open that picture. Try saving it as a JPEG or PNG first.")
+            return
+        # keep it small: a 1600 px JPEG in the settings folder, never inside the app
+        if max(img.width(), img.height()) > 1600:
+            img = img.scaled(1600, 1600, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+        os.makedirs(os.path.join(CFG_DIR, "rooms"), exist_ok=True)
+        fn = re.sub(r"[^A-Za-z0-9_-]+", "_", name) + f"_{int(time.time())}.jpg"
+        img.save(os.path.join(CFG_DIR, "rooms", fn), "JPG", 85)
+        old = lay.get("backdrop")
+        if old and old != fn:
+            try:
+                os.remove(os.path.join(CFG_DIR, "rooms", old))
+            except OSError:
+                pass
+        lay["backdrop"] = fn
+        # match the room's shape to the picture so it isn't stretched
+        lay["depth"] = round(lay.get("width", 60) * img.height() / max(img.width(), 1))
+        self.save_layouts()
+        self.set_layout(name)
+        self.edit_btn.setChecked(True)
+
+    def toggle_edit(self, on):
+        self.edit_bar.setVisible(on)
+        if on:
+            b = self.tool_grp.buttons()[0]
+            b.setChecked(True)
+            self.map.edit_tool = "move"
+        else:
+            self.map.edit_tool = None
+            self.save_layouts()
+        self.edit_btn.setText("✓  Done editing" if on else "✎  Edit layout")
+        self.refresh_map()
+
+    def room_size_changed(self, *_):
+        lay = self.user_layouts().get(self.cur_layout_name())
+        if lay is not None:
+            lay["width"], lay["depth"] = self.room_w.value(), self.room_d.value()
+            self.map.update()
+
+    def add_layout_item(self, kind, x, y, w, h):
+        lay = self.user_layouts().get(self.cur_layout_name())
+        if lay is None:
+            return
+        it = dict(type=kind, x=x, y=y)
+        if kind in SeatMap.RECT_TYPES:
+            it.update(w=w, h=h)
+        if kind == "pews":
+            d = QtWidgets.QDialog(self); d.setWindowTitle("Pews / chairs")
+            f = QtWidgets.QFormLayout(d)
+            nm = QtWidgets.QLineEdit(["Left", "Center", "Right", "Balcony", "Side"][
+                min(4, sum(1 for i in lay["items"] if i["type"] == "pews"))])
+            rows = QtWidgets.QSpinBox(); rows.setRange(1, 60); rows.setValue(max(1, round(h / 3.5)))
+            parts = QtWidgets.QComboBox(); parts.addItems(["1 (one spot per row)", "2 (left / right end)",
+                                                           "3 (left / center / right)", "4"])
+            parts.setCurrentIndex(1 if w < 30 else 2)
+            f.addRow("Section name", nm); f.addRow("Rows in this block", rows)
+            f.addRow("Measuring spots per row", parts)
+            bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+            bb.accepted.connect(d.accept); bb.rejected.connect(d.reject)
+            f.addRow(bb)
+            if not exec_in_window(d):
+                return
+            n = rows.value()
+            ids = {i.get("id") for i in lay["items"]}
+            base = re.sub(r"[^A-Za-z]", "", nm.text())[:3] or "P"
+            pid, k = base, 2
+            while pid in ids:
+                pid, k = f"{base}{k}", k + 1
+            it.update(id=pid, label=nm.text().strip() or "Pews", rows=n, pitch=round(h / n, 2),
+                      parts=parts.currentIndex() + 1)
+            it.pop("h", None)
+        elif kind in ("speaker", "sub", "fill", "label"):
+            default = {"speaker": "Main", "sub": "Sub", "fill": "Fill", "label": "Aisle"}[kind]
+            txt = get_text(self, "Label", "Name it (shows on the map):", default)
+            if txt is None:
+                return
+            it["label"] = txt.strip()[:24]
+        elif kind == "stage":
+            it["label"] = "Stage"
+        elif kind == "mix":
+            it.update(label="Mix position", id=f"mix{sum(1 for i in lay['items'] if i['type'] == 'mix') + 1}")
+        elif kind == "seat":
+            txt = get_text(self, "Seat", "Name this spot (e.g. Balcony front, Overflow):", "Seat")
+            if txt is None:
+                return
+            it.update(label=txt.strip()[:30], id=f"seat{int(time.time() * 1000) % 10 ** 8}")
+        elif kind == "area":
+            txt = get_text(self, "Zone", "Name the zone (e.g. Balcony, Overflow):", "Balcony")
+            if txt is None:
+                return
+            it["label"] = txt.strip()[:30]
+        lay["items"].append(it)
+        self.save_layouts()
+
+    def delete_layout_item(self, i):
+        lay = self.user_layouts().get(self.cur_layout_name())
+        if lay is None or not (0 <= i < len(lay["items"])):
+            return
+        it = lay["items"][i]
+        if ask_yes(self, APP_NAME, f"Delete {it.get('label') or it['type']} from the layout?", default_yes=True):
+            del lay["items"][i]
+            self.save_layouts()
 
     # ---------- seat placement
-    def place_seat(self, r, c):
-        self.cur_pos = (r, c)
-        self.seat_pos.setText(f"Map: row {r + 1}, seat {c + 1}")
-        if not self.seat_name.text().strip():
-            self.seat_name.setText(f"Row {r + 1} seat {c + 1}")
+    def place_seat(self, key, label):
+        self.cur_pos = (self.cur_layout_name(), key)
+        self.seat_pos.setText(f"Map: {label} ({self.cur_layout_name()})")
+        self.seat_name.setText(label)
 
     # ---------- measuring
     def _ensure_running(self):
@@ -6944,7 +7422,8 @@ class RoomPanel(QtWidgets.QWidget):
         lf = smooth_response(h, fs, 24, GRID_LF)
         mtf = [mtf_from_ir(h, fs, fc).tolist() for fc in STI_BANDS]
         sid = f"s{int(time.time() * 1000)}"
-        seat = dict(id=sid, name=c["name"], pos=list(c["pos"]) if c["pos"] else None,
+        seat = dict(id=sid, name=c["name"], room=c["pos"][0] if c["pos"] else None,
+                    pos=c["pos"][1] if c["pos"] else None,
                     time=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
                     laeq=weighted_leq(sig, fs, off, "A"), lceq=weighted_leq(sig, fs, off, "C"),
                     bg_a=weighted_leq(bg, fs, off, "A"),
@@ -7333,34 +7812,46 @@ class RoomPanel(QtWidgets.QWidget):
         self.map.rows, self.map.cols = self.map_rows.value(), self.map_cols.value()
         metric = self.map_metric.currentIndex()
         vals = {}
-        placed = [s for s in self.seats if s.get("pos")]
-        ref = next((s for s in self.seats if "mix" in s["name"].lower()), self.seats[0] if self.seats else None)
+        room = self.cur_layout_name()
+
+        def where(s):                     # (room, key); seats from the first 2.4 builds stored [row, col]
+            pos = s.get("pos")
+            if isinstance(pos, list) and len(pos) == 2:
+                return GRID_LAYOUT, f"g:{pos[0]},{pos[1]}"
+            return s.get("room"), pos
+        placed = [s for s in self.seats if s.get("pos") and where(s)[0] == room]
+        here = placed or self.seats
+        ref = next((s for s in here if "mix" in s["name"].lower()), here[0] if here else None)
         for s in placed:
-            r, c = s["pos"]
+            key = where(s)[1]
             if metric == 0 and ref is not None:
                 d = s["laeq"] - ref["laeq"]
                 col = T["green"] if abs(d) <= 3 else T["yellow"] if abs(d) <= 6 else T["red"]
-                vals[(r, c)] = (f"{d:+.0f}", col, s["name"])
+                vals[key] = (f"{d:+.0f}", col, s["name"])
             elif metric == 1:
                 v = self.seat_sti(s)[0]
                 col = "#2fb67c" if v >= .75 else T["green"] if v >= .6 else T["yellow"] if v >= .45 else "#e8833a" if v >= .3 else T["red"]
-                vals[(r, c)] = (f"{v:.2f}", col, s["name"])
+                vals[key] = (f"{v:.2f}", col, s["name"])
             elif metric == 2:
                 v = mid_rt(_rt_dict(s["rt"]))
                 lo, hi = RT_STYLES.get(self.rt_style.currentText(), (0.8, 1.4))
                 col = T["green"] if v and lo <= v <= hi else T["yellow"] if v else T["dim"]
-                vals[(r, c)] = (f"{v:.1f}" if v else "—", col, s["name"])
+                vals[key] = (f"{v:.1f}" if v else "—", col, s["name"])
             else:
                 d = s["sig_oct"].get("125", 0) - s["sig_oct"].get("1000", 0)
                 avg = np.mean([x["sig_oct"].get("125", 0) - x["sig_oct"].get("1000", 0) for x in placed])
                 dd = d - avg
                 col = T["green"] if abs(dd) <= 3 else T["yellow"] if abs(dd) <= 6 else T["red"]
-                vals[(r, c)] = (f"{dd:+.0f}", col, s["name"])
+                vals[key] = (f"{dd:+.0f}", col, s["name"])
         self.map.values = vals
         self.map.update()
         tips = []
-        if not placed:
-            tips.append(("ℹ", "Click a square, then press Measure this seat. Seats measured without a square "
+        if self.map.edit_tool:
+            tips.append(("✎", "Editing: pick what to add above, then click or drag on the map. <b>Move</b> drags "
+                              "things around; right-click anything to delete it. Set the room's width and depth "
+                              "(paces × 2.5 ≈ feet) so it isn't squashed. Press <b>Done editing</b> when finished."))
+        elif not placed:
+            tips.append(("ℹ", "Click a pew end or seat, then press Measure this seat. Seats measured without a spot "
                               "still count everywhere else, just not on the map."))
         elif metric == 0:
             tips.append(("ℹ", f"Numbers are dB louder (+) or quieter (−) than <b>{ref['name']}</b>. Green = within "
