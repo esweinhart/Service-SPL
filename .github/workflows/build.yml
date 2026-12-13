@@ -53,6 +53,7 @@ jobs:
           . venv/bin/activate
           python tests/test_iec61672.py
           python tests/test_engine.py
+          python tests/test_room.py
       - name: Build Universal .app
         run: |
           . venv/bin/activate
