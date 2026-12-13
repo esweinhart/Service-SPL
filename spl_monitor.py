@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.3.10"
+APP_VERSION = "2.4.1"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -393,6 +393,7 @@ class Engine:
         self.rta = None          # ThirdOctaveBank when the RTA panel is visible
         self.extra = []          # more banks (room EQ measurements)
         self.tap = None          # list of corrected blocks for the spectrogram
+        self.rec = None          # list of corrected blocks while a room measurement records
         self.dose = make_dosimeters()
         self.cal_target = 0
         self.cal_sum = 0.0
@@ -435,6 +436,8 @@ class Engine:
         if self.tap is not None:
             self.tap.append(x)
             del self.tap[:-400]
+        if self.rec is not None:
+            self.rec.append(x.copy())
         if self.rta is not None:
             self.rta.process(x)
         for b in self.extra:
@@ -574,21 +577,34 @@ class NoisePlayer:
         self.buf = None
         self.pos = 0
         self.ch = 0
+        self.chs = [0]
         self.gain = 1.0
+        self.once = False        # play the buffer once (room measurements), then silence
         self.lock = threading.Lock()
 
     @property
     def playing(self):
         return self.buf is not None
 
-    def set_buffer(self, buf):
+    def set_buffer(self, buf, once=False):
+        """buf: 1-D (same signal on every channel) or 2-D (one column per channel in `chs`)."""
         with self.lock:
-            self.buf, self.pos = buf, 0
+            self.buf, self.pos, self.once = buf, 0, once
+
+    @property
+    def finished(self):
+        return self.buf is not None and self.once and self.pos >= len(self.buf)
 
     def read(self, n):
         with self.lock:
             if self.buf is None:
                 return np.zeros(n, np.float32)
+            if self.once:
+                seg = self.buf[self.pos:self.pos + n]
+                self.pos += len(seg)
+                if len(seg) < n:
+                    seg = np.concatenate([seg, np.zeros((n - len(seg),) + self.buf.shape[1:], np.float32)])
+                return seg * self.gain
             idx = (self.pos + np.arange(n)) % len(self.buf)
             self.pos = (self.pos + n) % len(self.buf)
             return self.buf[idx] * self.gain
@@ -599,6 +615,7 @@ class NoisePlayer:
         self.close()
         chs = list(ch) if isinstance(ch, (list, tuple)) else [ch]
         self.ch = chs[0]
+        self.chs = chs
         if device is None or sd is None:
             return 48000
         info = sd.query_devices(device)
@@ -614,8 +631,8 @@ class NoisePlayer:
         def cb(out, frames, t, status):
             out.fill(0)
             x = self.read(frames)
-            for col in (range(len(chs)) if "ASIO" in api else chs):
-                out[:, col] = x
+            for j, col in enumerate(range(len(chs)) if "ASIO" in api else chs):
+                out[:, col] = x if x.ndim == 1 else x[:, min(j, x.shape[1] - 1)]
 
         if "ASIO" in api:
             self.stream = sd.OutputStream(device=device, channels=len(chs), samplerate=fs, dtype="float32",
@@ -638,6 +655,66 @@ class NoisePlayer:
         self.close()
 
 
+class SimRoom:
+    """A pretend church for the simulator: each output channel reaches the mic through its own impulse
+    response (direct sound, a reflection, a 1.3 s reverb tail with longer bass decay, two room modes).
+    Output 3 and up act like a subwoofer that arrives late and with flipped polarity, so the alignment
+    tool has something to find."""
+    RT = {63: 2.0, 125: 1.8, 250: 1.6, 500: 1.4, 1000: 1.3, 2000: 1.15, 4000: 0.95, 8000: 0.75}
+
+    def __init__(self, fs, seed=5):
+        self.fs = fs
+        rng = np.random.default_rng(seed)
+        n = int(fs * 2.6)
+        t = np.arange(n) / fs
+        tail = np.zeros(n)
+        for fc, rt in self.RT.items():
+            if fc * 1.41 < fs / 2:
+                tail += signal.sosfilt(octave_sos(fs, fc), rng.standard_normal(n)) * np.exp(-6.91 * t / rt)
+        tail *= np.clip((t - 0.012) / 0.01, 0, 1)       # the reverb builds up after the first reflections
+        tail *= 0.75 / math.sqrt(float(np.sum(tail ** 2)))
+        vary = seed != 5                                                   # another seat: other level / modes
+        dgain = rng.uniform(0.55, 1.5) if vary else 1.0
+        level = 10 ** ((rng.uniform(-5, 2) if vary else 0) / 20)
+        for f0, g, q in ((56.0, rng.uniform(2, 10) if vary else 7.0, 6.0),
+                         (112.0, rng.uniform(-6, 7) if vary else 5.0, 8.0)):     # room modes
+            A = 10 ** (g / 40); w0 = 2 * math.pi * f0 / fs; al = math.sin(w0) / (2 * q)
+            tail = signal.lfilter([1 + al * A, -2 * math.cos(w0), 1 - al * A],
+                                  [1 + al / A, -2 * math.cos(w0), 1 - al / A], tail)
+        self.irs = {}
+        for ch in range(2):
+            h = tail.copy()
+            d = int(fs * (0.004 + 0.0006 * ch))
+            h[d] += dgain
+            h[d + int(fs * 0.0029)] += 0.45 * dgain * (1 if ch == 0 else 0.5)     # a reflection off the stage lip
+            self.irs[ch] = h / math.sqrt(float(np.sum(h ** 2))) * level
+        sub = np.zeros(n)
+        sub[int(fs * 0.0095)] = -1.0                                       # arrives 5.5 ms late, polarity flipped
+        sub = signal.sosfilt(signal.butter(4, 90, fs=fs, output="sos"), sub)
+        sub = sub + 0.5 * signal.sosfilt(signal.butter(2, 90, fs=fs, output="sos"), tail)
+        self.irs["sub"] = sub / math.sqrt(float(np.sum(sub ** 2))) * 0.15 * level   # ~6 dB above the mains in the lows
+        self.state = {}
+
+    def ir(self, ch):
+        return self.irs[ch] if ch in self.irs else self.irs["sub"] if ch >= 2 else self.irs[0]
+
+    def process(self, ch, x, B=8192):
+        """Stream x through channel ch's impulse response (FFT overlap-add in blocks of B, B samples late)."""
+        st = self.state.get(ch)
+        if st is None:
+            h = self.ir(ch)
+            N = 2 ** int(math.ceil(math.log2(B + len(h))))
+            st = self.state[ch] = dict(H=np.fft.rfft(h, N), N=N, inp=np.zeros(0), out=np.zeros(B), ola=np.zeros(N))
+        st["inp"] = np.concatenate([st["inp"], x])
+        while len(st["inp"]) >= B:
+            blk, st["inp"] = st["inp"][:B], st["inp"][B:]
+            st["ola"] += np.fft.irfft(np.fft.rfft(blk, st["N"]) * st["H"], st["N"])
+            st["out"] = np.concatenate([st["out"], st["ola"][:B]])
+            st["ola"] = np.concatenate([st["ola"][B:], np.zeros(B)])
+        o, st["out"] = st["out"][:len(x)], st["out"][len(x):]
+        return o
+
+
 class SimSource:
     """Test input paced by the wall clock: pink noise with a slow swell, a 94 dB calibrator tone,
     or the pink-noise generator routed through a fake room (per-channel speaker gains)."""
@@ -652,6 +729,9 @@ class SimSource:
         self.done = 0
         self.zi = np.zeros(3)
         self.inject = None           # NoisePlayer when the pink-noise generator plays to "Simulated"
+        self.room = None             # SimRoom, made the first time noise plays into the simulator
+        self.extra = None            # one-off sound (a simulated balloon pop) mixed into the next reads
+        self.quiet = False           # an empty, silent room (listening for balloon pops)
 
     def read(self):
         target = int((time.monotonic() - self.t0) * self.fs)
@@ -660,9 +740,24 @@ class SimSource:
             return []
         t = (self.done + np.arange(n)) / self.fs
         self.done = target
+        if self.extra is not None:
+            seg, self.extra = self.extra[:n], (self.extra[n:] if len(self.extra) > n else None)
+            pad = np.zeros(n); pad[:len(seg)] = seg
+            return [pad + 1e-4 * np.random.randn(n)]
         if self.inject is not None and self.inject.playing:
-            g = 10 ** ((self.ROOM[self.inject.ch % len(self.ROOM)] - 12) / 20)
-            return [self.inject.read(n).astype(np.float64) * g + 1e-4 * np.random.randn(n)]
+            if self.room is None:
+                self.room = SimRoom(self.fs)
+            x = self.inject.read(n).astype(np.float64)
+            chs = getattr(self.inject, "chs", [self.inject.ch])
+            cols = [x] if x.ndim == 1 else [x[:, j] for j in range(x.shape[1])]
+            y = np.zeros(n)
+            for j, c in enumerate(cols):
+                ch = chs[min(j, len(chs) - 1)] if x.ndim > 1 else chs[0]
+                g = 10 ** ((self.ROOM[ch % len(self.ROOM)] - 12) / 20)
+                y += self.room.process(ch, c * g)
+            return [y + 1e-4 * np.random.randn(n)]
+        if self.quiet:
+            return [1e-4 * np.random.randn(n)]
         if self.mode == "cal":   # 1 kHz tone that reads 94.0 dB with the default 120 dB offset
             return [math.sqrt(2) * 10 ** ((94 - 120) / 20) * np.sin(2 * np.pi * 1000 * t)
                     + 1e-5 * np.random.randn(n)]
@@ -1765,6 +1860,17 @@ class ReorderBar(QtWidgets.QWidget):
 SPEAKER_CHANNELS = ["Left + Right", "Left only", "Right only"] + [f"Output {i}" for i in range(1, 33)]
 
 
+def speaker_chs(c):
+    """Output channel indices for a SPEAKER_CHANNELS entry."""
+    if c == "Left + Right":
+        return [0, 1]
+    if c == "Left only":
+        return [0]
+    if c == "Right only":
+        return [1]
+    return [int(c.split()[-1]) - 1]
+
+
 class NoiseControls(QtWidgets.QWidget):
     """Output picker + Play/Stop for pink noise. One shared player in the main window, so only one plays."""
     def __init__(self, main, noise="Full-band pink (20 Hz - 20 kHz)", compact=False):
@@ -1786,7 +1892,8 @@ class NoiseControls(QtWidgets.QWidget):
         self.populate()
         i = self.chan.findText(nc.get("channels", "Left + Right"))
         self.chan.setCurrentIndex(max(i, 0))
-        self.play = QtWidgets.QPushButton("▶  Play pink noise"); self.play.setCheckable(True)
+        self.play_text = "▶  Play pink noise"
+        self.play = QtWidgets.QPushButton(self.play_text); self.play.setCheckable(True)
         self.play.clicked.connect(self.toggle)
         g.addWidget(QtWidgets.QLabel("Speakers out of"), 0, 0); g.addWidget(self.out, 0, 1, 1, 3)
         g.addWidget(QtWidgets.QLabel("Channels"), 1, 0); g.addWidget(self.chan, 1, 1)
@@ -1821,14 +1928,7 @@ class NoiseControls(QtWidgets.QWidget):
         self.out.setCurrentIndex(i if i >= 0 else 0)
 
     def channels(self):
-        c = self.chan.currentText()
-        if c == "Left + Right":
-            return [0, 1]
-        if c == "Left only":
-            return [0]
-        if c == "Right only":
-            return [1]
-        return [int(c.split()[-1]) - 1]
+        return speaker_chs(self.chan.currentText())
 
     def changed(self, *_):
         self.main.cfg["noise"] = dict(out_device=self.out.currentText(), channels=self.chan.currentText(),
@@ -1850,7 +1950,7 @@ class NoiseControls(QtWidgets.QWidget):
             fs = self.player.open(self.out.currentData(), self.channels())
         except Exception as ex:
             self.play.setChecked(False)
-            self.play.setText("▶  Play pink noise")
+            self.play.setText(self.play_text)
             message(self, "error", APP_NAME, f"Could not open the output:\n{ex}")
             return
         self.player.set_buffer(make_pink(fs, lo, min(hi, fs * 0.45), self.level.value(), seed=7))
@@ -1866,7 +1966,7 @@ class NoiseControls(QtWidgets.QWidget):
             if self.main.sim is not None and self.main.sim.inject is self.player:
                 self.main.sim.inject = None
         self.play.setChecked(False)
-        self.play.setText("▶  Play pink noise")
+        self.play.setText(self.play_text)
 
 
 class Tile(QtWidgets.QFrame):
@@ -5279,6 +5379,585 @@ def eq_suggestions(fc, labels, measured, target, lo_hz=40, hi_hz=16000, tol=2.0,
     return dev, tips
 
 
+# ======================================================================================================
+# Room acoustics maths: impulse response from periodic pink noise, RT60 (T20 / T30), STI, room modes,
+# parametric-EQ suggestions, comb-filter / echo check, two-speaker alignment (delay + polarity)
+# ======================================================================================================
+ROOM_BANDS = [63, 125, 250, 500, 1000, 2000, 4000, 8000]          # octave bands for RT60 / STI
+ROOM_BAND_LABELS = ["63", "125", "250", "500", "1k", "2k", "4k", "8k"]
+SOUND_SPEED = 343.0                                                  # m/s at about 20 °C
+FT_PER_M = 3.28084
+ROOM_P_ROOM = 2 ** 18          # noise period for a room capture (5.5 s at 48 kHz: long enough for the reverb tail)
+ROOM_P_PHASE = 2 ** 16         # noise period for the A / B / both alignment capture (1.4 s at 48 kHz)
+
+# Rough targets for the mid-frequency (500 Hz - 1 kHz) reverb time, by the way the room is used
+RT_STYLES = {
+    "Contemporary worship (band, IEMs)": (0.8, 1.4),
+    "Blended (band + choir / piano)": (1.1, 1.7),
+    "Traditional (choir, organ, hymns)": (1.5, 2.5),
+    "Speech / lecture / meeting room": (0.5, 1.0),
+    "Theater / cinema": (0.4, 0.9),
+}
+
+
+def octave_sos(fs, fc, frac=1):
+    """IEC 61260 style 1/frac-octave band-pass (6th-order Butterworth) around the exact base-10 centre."""
+    G = 10 ** 0.3
+    x = round(frac * math.log(fc / 1000) / math.log(G))
+    f0 = 1000 * G ** (x / frac)
+    lo, hi = f0 * G ** (-1 / (2 * frac)), min(f0 * G ** (1 / (2 * frac)), 0.48 * fs)
+    return signal.butter(3, [lo, hi], btype="bandpass", fs=fs, output="sos")
+
+
+def band_filter(x, fs, fc):
+    """Octave-band filter run backwards in time, so the filter's own ringing doesn't lengthen the decay."""
+    return signal.sosfilt(octave_sos(fs, fc), np.asarray(x, float)[::-1])[::-1]
+
+
+def decay_fit(curve_db, rate, top, bottom):
+    """Least-squares line through a decay curve (dB, 0 at the start) between `top` and `bottom` dB.
+    Returns (RT60 seconds, correlation) or None if the curve never got that low."""
+    below_top = np.nonzero(curve_db <= top)[0]
+    below_bot = np.nonzero(curve_db <= bottom)[0]
+    if not len(below_top) or not len(below_bot) or below_bot[0] - below_top[0] < 3:
+        return None
+    i0, i1 = below_top[0], below_bot[0]
+    t = np.arange(i0, i1 + 1) / rate
+    y = curve_db[i0:i1 + 1]
+    slope, _ = np.polyfit(t, y, 1)
+    if slope >= -1e-3:
+        return None
+    r = abs(np.corrcoef(t, y)[0, 1])
+    return -60.0 / slope, r
+
+
+def schroeder(e, fs, win=0.005):
+    """Backward-integrated decay curve of an energy signal (one band of an impulse response), with the
+    background noise found and taken out (a simplified Lundeby method, ISO 3382-1 Annex). Returns
+    (curve_db at `rate` Hz starting at the impulse peak, rate, INR in dB, noise-free length used in s)."""
+    n = max(1, int(fs * win))
+    m = len(e) // n
+    if m < 20:
+        return None
+    env = e[:m * n].reshape(m, n).mean(axis=1)
+    pk = int(np.argmax(env))
+    tail = env[pk:]
+    if len(tail) < 20:
+        return None
+    noise = float(np.mean(tail[-max(4, len(tail) // 10):]))
+    peak = float(tail[0])
+    inr = 10 * math.log10(max(peak, 1e-30) / max(noise, 1e-30))
+    # where the decay meets the noise (5 dB above it): integrate only up to there
+    sm = np.convolve(tail, np.ones(4) / 4, mode="same")
+    hit = np.nonzero(sm <= noise * 10 ** 0.5)[0]
+    tc = int(hit[0]) if len(hit) else len(tail) - 1
+    tc = max(tc, 8)
+    clean = np.clip(tail[:tc] - noise, 0, None)
+    # energy of the tail after the truncation point, assuming it keeps decaying at the same rate
+    db = 10 * np.log10(np.maximum(clean, 1e-30) / max(clean[0], 1e-30))
+    tail_e = 0.0
+    seg = np.nonzero((db <= -5) & (db >= db[-1] + 5))[0] if tc > 8 else []
+    if len(seg) > 3:
+        k = np.polyfit(seg / (fs / n), db[seg], 1)[0] * math.log(10) / 10     # nepers per second (negative)
+        if k < 0:
+            tail_e = clean[-1] * (-1 / (k / (fs / n)))
+    cum = np.cumsum(clean[::-1])[::-1] + tail_e
+    curve = 10 * np.log10(np.maximum(cum, 1e-30) / cum[0])
+    return curve, fs / n, inr, tc * n / fs
+
+
+def rt_from_ir(h, fs, bands=ROOM_BANDS):
+    """Reverb time per octave band from an impulse response. Returns {fc: dict(t20, t30, edt, inr, rt, q)}.
+    q: 'good' (T30, 45 dB+ range), 'ok' (T20, 35 dB+), 'rough' (T20 with 25-35 dB of range), 'none'."""
+    out = {}
+    for fc in bands:
+        if fc * 1.41 >= fs / 2:
+            continue
+        y = band_filter(h, fs, fc)
+        s = schroeder(y * y, fs)
+        if s is None:
+            out[fc] = dict(t20=None, t30=None, edt=None, inr=0, rt=None, q="none")
+            continue
+        curve, rate, inr, _ = s
+        t20 = decay_fit(curve, rate, -5, -25)
+        t30 = decay_fit(curve, rate, -5, -35)
+        edt = decay_fit(curve, rate, 0, -10)
+        d = dict(t20=t20[0] if t20 else None, t30=t30[0] if t30 else None, edt=edt[0] if edt else None,
+                 inr=inr)
+        if d["t30"] and inr >= 45:
+            d["rt"], d["q"] = d["t30"], "good"
+        elif d["t20"] and inr >= 35:
+            d["rt"], d["q"] = d["t20"], "ok"
+        elif d["t20"] and inr >= 25:
+            d["rt"], d["q"] = d["t20"], "rough"
+        else:
+            d["rt"], d["q"] = None, "none"
+        out[fc] = d
+    return out
+
+
+def combine_rt(results):
+    """Average several rt_from_ir() results band by band (only the usable ones)."""
+    out = {}
+    for fc in ROOM_BANDS:
+        vals = [r[fc] for r in results if fc in r and r[fc].get("rt")]
+        if not vals:
+            out[fc] = dict(rt=None, t20=None, t30=None, q="none", n=0)
+            continue
+        qs = [v["q"] for v in vals]
+        q = "good" if "good" in qs else "ok" if "ok" in qs else "rough"
+
+        def avg(k):
+            xs = [v[k] for v in vals if v.get(k)]
+            return float(np.mean(xs)) if xs else None
+        out[fc] = dict(rt=avg("rt"), t20=avg("t20"), t30=avg("t30"), edt=avg("edt"),
+                       inr=float(np.mean([v["inr"] for v in vals])), q=q, n=len(vals))
+    return out
+
+
+def mid_rt(rt):
+    vals = [rt[f]["rt"] for f in (500, 1000) if f in rt and rt[f].get("rt")]
+    return float(np.mean(vals)) if vals else None
+
+
+def rt_verdict(rt, style):
+    """Plain-language reading of a set of RT60 results. Returns a list of (icon, text)."""
+    lines = []
+    m = mid_rt(rt)
+    if m is None:
+        return [("⚠", "Not enough clean decay to measure. Make it louder (or the room quieter) and try again.")]
+    lo, hi = RT_STYLES.get(style, (0.8, 1.4))
+    if m < 0.5:
+        feel = "very dry (like a living room or studio)"
+    elif m < 1.0:
+        feel = "dry: speech is clear and the band sounds tight"
+    elif m < 1.5:
+        feel = "moderate: a good all-rounder"
+    elif m < 2.2:
+        feel = "live: lovely for singing and choirs, harder for speech and drums"
+    elif m < 3.5:
+        feel = "very live: big traditional-church sound, speech needs care"
+    else:
+        feel = "cathedral-like"
+    lines.append(("ℹ", f"Mid-range reverb time is {m:.2f} s. That's {feel}."))
+    if m < lo:
+        lines.append(("✓" if m >= lo * 0.8 else "ℹ",
+                      f"For {style.split(' (')[0].lower()} the usual range is {lo:.1f}-{hi:.1f} s, so the room is on "
+                      "the dry side. Congregational singing may feel thin; that's easy to add with a little "
+                      "reverb in the mix, but hard to take away."))
+    elif m > hi:
+        lines.append(("⚠", f"For {style.split(' (')[0].lower()} the usual range is {lo:.1f}-{hi:.1f} s, so the room is "
+                           "livelier than ideal. Expect words to blur and the band to wash out. Absorption (panels, "
+                           "curtains, carpet, seat cushions) on the back wall and ceiling helps most; point the "
+                           "speakers at the people, not the walls."))
+    else:
+        lines.append(("✓", f"Right in the usual {lo:.1f}-{hi:.1f} s range for {style.split(' (')[0].lower()}."))
+    bass = [rt[f]["rt"] for f in (125, 250) if f in rt and rt[f].get("rt")]
+    if bass:
+        br = float(np.mean(bass)) / m
+        if br > 1.3:
+            lines.append(("⚠", f"Bass hangs around {br:.1f}× longer than the mids. Kick and bass guitar will sound "
+                               "boomy and smeared. Bass traps in the corners help; in the mix, high-pass "
+                               "everything that doesn't need lows and keep the subs in check."))
+        elif br < 0.85:
+            lines.append(("ℹ", "Bass dies away faster than the mids, so the room may feel a little thin or cold."))
+        else:
+            lines.append(("✓", "Bass and mids decay at a similar rate. Nicely balanced."))
+    hi_rt = rt.get(4000, {}).get("rt")
+    if hi_rt and hi_rt < 0.6 * m:
+        lines.append(("ℹ", "The top end dies quickly (lots of soft surfaces, or a big room). Normal, but don't "
+                           "over-brighten the mix to make up for it."))
+    rough = [ROOM_BAND_LABELS[ROOM_BANDS.index(f)] for f, d in rt.items() if d.get("q") in ("rough", "none")]
+    if rough:
+        lines.append(("⚠", f"Low confidence in {', '.join(rough)} Hz: the decay didn't stand far enough above the "
+                           "background noise there. Turn the noise up, turn the HVAC off, and measure again."))
+    return lines
+
+
+# ---------- impulse response from periodic pink noise
+def pink_period(fs, n, rms_dbfs, seed=11):
+    """One period of full-band pink noise, exactly n samples long (loops seamlessly)."""
+    return make_pink(fs, 10, min(21000, fs * 0.46), rms_dbfs, seconds=n / fs, seed=seed)
+
+
+def periodic_ir(y, ref, starts, fs=48000):
+    """Impulse response from a recording of periodic noise: for each window start (one whole period each),
+    divide its spectrum by the reference's and average. The result is circularly shifted by the same
+    (unknown) latency for every window, so arrival times between windows of one recording compare exactly."""
+    P = len(ref)
+    X = np.fft.rfft(ref)
+    mag = np.abs(X)
+    keep = mag > mag.max() * 1e-3
+    # smooth 22 Hz - 18 kHz band limits: hard spectral edges would ring for seconds and look like reverb
+    f = np.arange(len(X)) / len(X)                # 0 .. 1 = 0 .. fs/2
+    fn = 22.0 / (fs / 2), 18000.0 / (fs / 2)
+    taper = (f / fn[0]) ** 8 / (1 + (f / fn[0]) ** 8) / (1 + (f / fn[1]) ** 8)
+    acc = np.zeros(len(X), complex)
+    k = 0
+    for s in starts:
+        seg = y[s:s + P]
+        if len(seg) < P:
+            continue
+        Y = np.fft.rfft(seg)
+        acc += np.where(keep, Y / np.where(keep, X, 1), 0) * taper
+        k += 1
+    if not k:
+        return None
+    return np.fft.irfft(acc / k, P)
+
+
+def find_onset(y, fs, lead_s):
+    """Where the noise starts in a recording that begins with `lead_s` seconds of silence (to ~5 ms).
+    Only needs to land inside the first (settling) period: any error just rotates the impulse response."""
+    n = max(1, int(fs * 0.005))
+    m = len(y) // n
+    if m < 50:
+        return int(lead_s * fs)
+    env = 10 * np.log10(np.maximum((y[:m * n] ** 2).reshape(m, n).mean(axis=1), 1e-30))
+    quiet = np.percentile(env[: max(4, int(lead_s * 0.8 * fs / n))], 20)
+    loud = np.percentile(env, 90)
+    thr = quiet + 0.5 * (loud - quiet)
+    k = 40                                            # must stay above the threshold for 0.2 s (not a cough)
+    above = env > thr
+    run = np.convolve(above.astype(int), np.ones(k, int), mode="valid")
+    hits = np.nonzero(run == k)[0]
+    return int(hits[0] * n) if len(hits) else int(lead_s * fs)
+
+
+def roll_to_peak(h, fs, pre=0.01, ref_peak=None):
+    """Rotate a circular impulse response so its main arrival sits `pre` seconds in."""
+    pk = int(np.argmax(np.abs(h))) if ref_peak is None else ref_peak
+    return np.roll(h, int(pre * fs) - pk), pk
+
+
+def band_levels(x, fs, offset, bands=ROOM_BANDS):
+    """Octave-band Leq (dB SPL) of a recording."""
+    out = {}
+    for fc in bands:
+        if fc * 1.41 >= fs / 2:
+            continue
+        y = signal.sosfilt(octave_sos(fs, fc), x)
+        out[fc] = 10 * math.log10(max(float(np.mean(y * y)), 1e-20)) + offset
+    return out
+
+
+def weighted_leq(x, fs, offset, kind="A"):
+    sos = weighting_sos(kind, fs)
+    y = x if sos is None else signal.sosfilt(sos, x)
+    return 10 * math.log10(max(float(np.mean(y * y)), 1e-20)) + offset
+
+
+# ---------- frequency response, smoothing
+def log_grid(lo=20.0, hi=20000.0, per_oct=48):
+    return lo * 2 ** (np.arange(int(per_oct * math.log2(hi / lo)) + 1) / per_oct)
+
+
+def smooth_response(h, fs, frac=6, grid=None):
+    """Magnitude (dB) of an impulse response on a log grid, 1/frac-octave power smoothing."""
+    grid = log_grid() if grid is None else grid
+    H = np.fft.rfft(h)
+    f = np.fft.rfftfreq(len(h), 1 / fs)
+    pw = np.abs(H) ** 2
+    cs = np.concatenate([[0], np.cumsum(pw)])
+    lo = np.searchsorted(f, grid * 2 ** (-0.5 / frac))
+    hi = np.maximum(np.searchsorted(f, grid * 2 ** (0.5 / frac)), lo + 1)
+    hi = np.minimum(hi, len(pw))
+    lo = np.minimum(lo, hi - 1)
+    p = (cs[hi] - cs[lo]) / (hi - lo)
+    return 10 * np.log10(np.maximum(p, 1e-30))
+
+
+def norm_response(db, grid, lo=500, hi=2000):
+    sel = (grid >= lo) & (grid <= hi)
+    return db - (np.mean(db[sel]) if sel.any() else 0)
+
+
+# ---------- parametric EQ suggestions
+def peq_db(grid, f0, gain, q, fs=48000):
+    """Magnitude (dB) of an RBJ peaking (bell) filter on `grid`."""
+    A = 10 ** (gain / 40)
+    w0 = 2 * math.pi * f0 / fs
+    al = math.sin(w0) / (2 * q)
+    b = [1 + al * A, -2 * math.cos(w0), 1 - al * A]
+    a = [1 + al / A, -2 * math.cos(w0), 1 - al / A]
+    _, H = signal.freqz(b, a, worN=np.asarray(grid, float), fs=fs)
+    return 20 * np.log10(np.maximum(np.abs(H), 1e-12))
+
+
+def fit_peq(grid, resp, target, lo=40, hi=16000, max_filters=8, max_boost=3.0, max_cut=12.0, tol=1.5,
+            q_range=(0.7, 10.0)):
+    """Greedy parametric-EQ fit of `resp` (dB) to `target` (dB) on a log grid. Cuts first: peaks are what EQ
+    fixes well; deep narrow dips are usually room cancellations and are left alone (and listed).
+    Returns (filters [dict(f, gain, q, why)], corrected response, dips [(f, depth)])."""
+    grid = np.asarray(grid, float)
+    sel = (grid >= lo) & (grid <= hi)
+    ref = (grid >= 500) & (grid <= 2000)
+    resid = resp - target
+    resid = resid - np.mean(resid[ref])
+    filters, eq = [], np.zeros_like(grid)
+    per_oct = 1 / math.log2(grid[1] / grid[0])
+    for _ in range(max_filters):
+        r = resid + eq
+        rs = np.where(sel, r, 0)
+        i = int(np.argmax(np.abs(rs)))
+        v = rs[i]
+        if abs(v) < tol:
+            break
+        # width of the bump: where it falls to half its height
+        half = v / 2
+        a = i
+        while a > 0 and sel[a - 1] and (r[a - 1] > half if v > 0 else r[a - 1] < half):
+            a -= 1
+        b = i
+        while b < len(r) - 1 and sel[b + 1] and (r[b + 1] > half if v > 0 else r[b + 1] < half):
+            b += 1
+        bw = max((b - a + 1) / per_oct, 1 / 24)
+        q = float(np.clip(math.sqrt(2 ** bw) / (2 ** bw - 1), *q_range))
+        if v > 0:
+            gain = -min(v, max_cut)
+        else:
+            if bw < 1 / 3 or v < -10 or max_boost <= 0:
+                # a narrow or deep dip: don't chase it, mark it handled so the loop moves on
+                eq[a:b + 1] -= r[a:b + 1]
+                filters.append(dict(f=float(grid[i]), gain=0.0, q=q, why="dip", depth=float(v)))
+                continue
+            gain = min(-v, max_boost)
+        eq = eq + peq_db(grid, grid[i], gain, q)
+        filters.append(dict(f=float(grid[i]), gain=float(gain), q=q, why="peak" if v > 0 else "broad dip"))
+    dips = [(fl["f"], fl["depth"]) for fl in filters if fl["why"] == "dip" and fl["depth"] <= -6]
+    filters = [fl for fl in filters if fl["why"] != "dip"]
+    filters.sort(key=lambda fl: fl["f"])
+    return filters, resid + _eq_sum(grid, filters), dips
+
+
+def _eq_sum(grid, filters):
+    out = np.zeros_like(np.asarray(grid, float))
+    for fl in filters:
+        out += peq_db(grid, fl["f"], fl["gain"], fl["q"])
+    return out
+
+
+def fmt_hz(f):
+    return f"{f / 1000:.2f}".rstrip("0").rstrip(".") + "k" if f >= 1000 else f"{f:.0f}"
+
+
+# ---------- room modes
+def room_modes(L, W, H, fmax=300.0, n_max=8):
+    """Modes of a rectangular room (dimensions in metres). Returns sorted [(f, (nx, ny, nz), kind)]."""
+    out = []
+    for nx in range(n_max + 1):
+        for ny in range(n_max + 1):
+            for nz in range(n_max + 1):
+                if nx == ny == nz == 0:
+                    continue
+                f = SOUND_SPEED / 2 * math.sqrt((nx / L) ** 2 + (ny / W) ** 2 + (nz / H) ** 2)
+                if f <= fmax:
+                    k = sum(1 for v in (nx, ny, nz) if v)
+                    out.append((f, (nx, ny, nz), {1: "axial", 2: "tangential", 3: "oblique"}[k]))
+    return sorted(out)
+
+
+def schroeder_freq(rt, volume_m3):
+    """Below this frequency the room behaves as separate modes rather than a smooth reverberant field."""
+    return 2000 * math.sqrt(rt / volume_m3) if rt and volume_m3 > 0 else None
+
+
+def find_lf_peaks(grid, resp, lo=20, hi=300, thr=4.0):
+    """Peaks and dips in a low-frequency response (dB) compared with a 1-octave smoothed trend."""
+    grid = np.asarray(grid, float)
+    sel = (grid >= lo) & (grid <= hi)
+    per_oct = 1 / math.log2(grid[1] / grid[0])
+    k = max(3, int(per_oct))
+    trend = np.convolve(np.pad(resp, k, mode="edge"), np.ones(2 * k + 1) / (2 * k + 1), mode="same")[k:-k]
+    d = resp - trend
+    peaks, dips = [], []
+    for i in range(1, len(grid) - 1):
+        if not sel[i]:
+            continue
+        if d[i] >= thr and d[i] >= d[i - 1] and d[i] > d[i + 1]:
+            a = b = i
+            while a > 0 and d[a - 1] > d[i] - 3:
+                a -= 1
+            while b < len(d) - 1 and d[b + 1] > d[i] - 3:
+                b += 1
+            bw = max((b - a + 1) / per_oct, 1 / 24)
+            q = float(np.clip(math.sqrt(2 ** bw) / (2 ** bw - 1), 1.0, 16.0))
+            peaks.append(dict(f=float(grid[i]), height=float(d[i]), q=q))
+        if d[i] <= -thr - 2 and d[i] <= d[i - 1] and d[i] < d[i + 1]:
+            dips.append(dict(f=float(grid[i]), depth=float(d[i])))
+    return peaks, dips, trend
+
+
+# ---------- STI (IEC 60268-16, indirect method from an impulse response)
+STI_BANDS = [125, 250, 500, 1000, 2000, 4000, 8000]
+STI_MOD = [0.63, 0.8, 1.0, 1.25, 1.6, 2.0, 2.5, 3.15, 4.0, 5.0, 6.3, 8.0, 10.0, 12.5]
+STI_ALPHA = [0.085, 0.127, 0.230, 0.233, 0.309, 0.224, 0.173]
+STI_BETA = [0.085, 0.078, 0.065, 0.011, 0.047, 0.095]
+STI_SPEECH = [2.9, 2.9, -0.8, -6.8, -12.8, -18.8, -24.8]        # male speech, octave dB re its A-weighted level
+STI_THRESH = [46.0, 27.0, 12.0, 6.5, 7.5, 8.0, 12.0]               # absolute reception threshold, dB SPL
+STI_RATINGS = [(0.75, "Excellent"), (0.60, "Good"), (0.45, "Fair"), (0.30, "Poor"), (0.0, "Bad")]
+
+
+def sti_rating(v):
+    for lim, name in STI_RATINGS:
+        if v >= lim:
+            return name
+    return "Bad"
+
+
+def mtf_from_ir(h, fs, fc):
+    """Modulation transfer m(F) of one octave band, from the impulse response (Schroeder's formula)."""
+    y = band_filter(h, fs, fc)
+    e = y * y
+    pk = int(np.argmax(e))
+    e = e[max(0, pk - int(0.005 * fs)):]
+    s = schroeder(e, fs)
+    if s is not None:                       # stop at the noise, so measurement noise isn't counted as reverb
+        e = e[:int(min(len(e), (s[3] + 0.005) * fs))]
+    t = np.arange(len(e)) / fs
+    tot = float(e.sum())
+    if tot <= 0:
+        return np.zeros(len(STI_MOD))
+    return np.array([abs(np.sum(e * np.exp(-2j * math.pi * F * t))) / tot for F in STI_MOD])
+
+
+def sti_from_mtf(mtf, speech_db, noise_db):
+    """STI from per-band MTFs (7 × 14), speech band levels and noise band levels (dB SPL), with the
+    auditory masking and reception-threshold corrections of IEC 60268-16 ed. 4."""
+    mtf = np.array(mtf, float)
+    Is = 10 ** (np.array(speech_db) / 10)
+    In = 10 ** (np.array(noise_db) / 10)
+    Irt = 10 ** (np.array(STI_THRESH) / 10)
+    tot_db = 10 * np.log10(Is + In)
+    mti = []
+    for k in range(7):
+        if k:
+            L = tot_db[k - 1]
+            am = (0.5 * L - 65 if L < 63 else 1.8 * L - 146.9 if L < 67 else 0.5 * L - 59.8 if L < 100 else -10)
+            Iam = (Is[k - 1] + In[k - 1]) * 10 ** (am / 10)
+        else:
+            Iam = 0.0
+        m = mtf[k] * Is[k] / (Is[k] + In[k] + Iam + Irt[k])
+        m = np.clip(m, 1e-6, 0.999999)
+        snr = np.clip(10 * np.log10(m / (1 - m)), -15, 15)
+        mti.append(float(np.mean((snr + 15) / 30)))
+    sti = sum(a * v for a, v in zip(STI_ALPHA, mti)) - sum(
+        b * math.sqrt(mti[k] * mti[k + 1]) for k, b in enumerate(STI_BETA))
+    return float(np.clip(sti, 0, 1)), mti
+
+
+def speech_bands(laeq):
+    """Male speech octave levels (dB SPL) for an A-weighted speech level."""
+    return [laeq + s for s in STI_SPEECH]
+
+
+def sti_from_ir(h, fs, speech_laeq, noise_bands):
+    """STI at a seat from its impulse response, the expected speech level there (dBA) and the background
+    noise per octave (dict fc -> dB SPL)."""
+    mtf = [mtf_from_ir(h, fs, fc) for fc in STI_BANDS]
+    noise = [noise_bands.get(fc, -50.0) for fc in STI_BANDS]
+    return sti_from_mtf(mtf, speech_bands(speech_laeq), noise)
+
+
+def sti_tips(sti, rt, mti, snr_low):
+    tips = []
+    if sti >= 0.60:
+        tips.append(("✓", "Speech should be clear here. Sermons and announcements will be easy to follow."))
+    elif sti >= 0.45:
+        tips.append(("ℹ", "Speech is understandable but takes some effort, especially for older listeners "
+                          "or anyone with hearing loss. Aim for 0.60 or more."))
+    else:
+        tips.append(("⚠", "Speech will be hard to follow here. People will say “I can hear it but I can't "
+                          "understand it.”"))
+    if snr_low:
+        tips.append(("⚠", "Background noise (HVAC, fans, projectors) is eating into the score. Measure with the "
+                          "room as it will be during a service, and quiet what you can."))
+    if rt and rt > 1.4:
+        tips.append(("ℹ", "Reverb is the main thing holding the score down. Aim the speakers at the seats, not "
+                          "the walls; more, closer speakers (fills, delays) beat one loud cluster; "
+                          "absorption on the back wall helps."))
+    if len(mti) == 7 and mti[0] + mti[1] < mti[3] + mti[4] - 0.25:
+        tips.append(("ℹ", "Low frequencies are muddying speech: high-pass the speech mics around 100-150 Hz."))
+    return tips
+
+
+# ---------- echo / comb filter check, two-source alignment
+def echo_check(h, fs, min_ms=0.3, max_ms=30.0, thr_db=-10.0):
+    """Strong copies of the direct sound arriving soon after it: each one combs the response.
+    Returns [dict(ms, db, feet, notch_hz)]."""
+    a = np.abs(signal.hilbert(h))
+    n = max(1, int(fs * 0.0003))
+    m = len(a) // n
+    env = a[:m * n].reshape(m, n).max(axis=1)
+    i0 = int(np.argmax(env))
+    pk = env[i0]
+    out = []
+    lo, hi = i0 + max(1, int(min_ms / 1000 * fs / n)), min(m - 1, i0 + int(max_ms / 1000 * fs / n))
+    for i in range(lo, hi):
+        if env[i] >= env[i - 1] and env[i] >= env[i + 1]:
+            db = 20 * math.log10(max(env[i], 1e-12) / pk)
+            if db >= thr_db:
+                ms = (i - i0) * n / fs * 1000
+                out.append(dict(ms=ms, db=db, feet=ms / 1000 * SOUND_SPEED * FT_PER_M, notch_hz=1000 / ms))
+    out.sort(key=lambda d: -d["db"])
+    res = []
+    for d in out:                       # drop near-duplicates of a stronger arrival
+        if all(abs(d["ms"] - r["ms"]) > 0.25 for r in res):
+            res.append(d)
+    return res[:3]
+
+
+def align_sources(hA, hB, fs, f_lo=20.0, f_hi=2000.0, max_ms=30.0):
+    """Best delay and polarity for two sources measured from one recording (same time base).
+    Returns dict(delay_ms (>0: delay A, <0: delay B), flip (bool: flip B), gain_now, gain_best, band)."""
+    n = len(hA)
+    f = np.fft.rfftfreq(n, 1 / fs)
+    A, B = np.fft.rfft(hA), np.fft.rfft(hB)
+    # where both are within 10 dB of each other and each well above its own floor: that's where they interact
+    sm = lambda X: np.convolve(np.abs(X) ** 2, np.ones(64) / 64, mode="same")
+    pa, pb = sm(A), sm(B)
+    sel = (f >= f_lo) & (f <= f_hi) & (np.abs(10 * np.log10((pa + 1e-30) / (pb + 1e-30))) < 10)
+    sel &= (pa > pa[(f >= f_lo) & (f <= f_hi)].max() * 1e-3) & (pb > pb[(f >= f_lo) & (f <= f_hi)].max() * 1e-3)
+    if sel.sum() < 16:
+        return None
+    fs_ = f[sel]
+    w = 1 / np.maximum(fs_, 1)               # equal weight per octave
+    Aa, Bb = A[sel], B[sel]
+    ideal = np.sum(w * (np.abs(Aa) + np.abs(Bb)) ** 2)
+
+    def score(tau, pol):
+        X = Aa * np.exp(-2j * np.pi * fs_ * max(tau, 0)) + pol * Bb * np.exp(-2j * np.pi * fs_ * max(-tau, 0))
+        return np.sum(w * np.abs(X) ** 2) / ideal
+    now = score(0.0, 1)
+    cands = [(score(tau, pol), tau, pol) for tau in np.arange(-max_ms, max_ms + 0.001, 0.05) / 1000
+             for pol in (1, -1)]
+    top = max(c[0] for c in cands)
+    # several settings can sum almost equally well (a delay one cycle longer...): take the smallest delay
+    best = min((c for c in cands if c[0] >= top * 10 ** (-0.2 / 10)), key=lambda c: (abs(c[1]), c[2] < 0))
+    if now >= best[0] * 10 ** (-0.3 / 10):
+        best = (now, 0.0, 1)
+    return dict(delay_ms=best[1] * 1000, flip=best[2] < 0, gain_now=10 * math.log10(max(now, 1e-9)),
+                gain_best=10 * math.log10(max(best[0], 1e-9)), band=(float(fs_.min()), float(fs_.max())))
+
+
+def cancel_bands(grid, a_db, b_db, both_db, thr=3.0):
+    """Frequency ranges where A and B together are quieter than the louder one alone (they're cancelling)."""
+    loss = np.maximum(a_db, b_db) - both_db
+    bad = loss > thr
+    out, i = [], 0
+    while i < len(grid):
+        if bad[i]:
+            j = i
+            while j + 1 < len(grid) and bad[j + 1]:
+                j += 1
+            if j > i:
+                out.append((float(grid[i]), float(grid[j]), float(loss[i:j + 1].max())))
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
 class EqPlot(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
@@ -5359,6 +6038,24 @@ Press <b>M</b> (or ◆ Marker) to drop markers like “sermon” or “band in�
 <li><b>OSHA PEL</b>: the legal limit (ignores anything under 90 dBA).</li></ul>
 <p>Reset the dose at the start of a shift or call time. It survives Stop/Start. Guidance only, not a certified dosimeter.</p>"""),
     ("Room EQ", "__EQ__"),
+    ("Room acoustics", """<h2>Room acoustics: reverb, EQ, bass, speech, phase</h2>
+<p>Press <b>Room</b> on the bottom bar (or Tools → Room acoustics…). It's a separate box that measures the room and the PA
+and explains the results in plain words. Each tab has its own step-by-step guide on the left.</p>
+<ol><li><b>Calibrate the mic</b> first (load the TM1 cal file).</li>
+<li>Empty, quiet room. Mic on a stand at seated ear height, pointing at the ceiling.</li>
+<li>Pick the output feeding the PA, press <b>Play steady noise</b> and bring the PA up to about 85-90 dBA at the mic.
+Wear ear protection.</li>
+<li>Name the seat (click its square on the <b>Seat map</b> tab), press <b>Measure this seat</b> and stay quiet for about
+20 seconds: 3 s of room noise, then pink noise.</li>
+<li>Repeat for 3-6 seats around the room.</li></ol>
+<ul><li><b>Reverb (RT60)</b>: how long sound rings on, per octave, against the usual range for your kind of service.
+No PA? Pop a balloon instead.</li>
+<li><b>Room EQ</b>: the seats' average against a target curve, and a list of PEQ filters (frequency, gain, Q) to copy.</li>
+<li><b>Bass &amp; modes</b>: booms and holes in the low end, matched to your room's size.</li>
+<li><b>Speech (STI)</b>: a 0-1 clarity score per seat. 0.60 or better is good.</li>
+<li><b>Phase &amp; alignment</b>: plays speaker A, B, then both, and suggests the delay and polarity that make them add up
+instead of cancel. It also checks for echoes that cause comb filtering.</li>
+<li><b>Seat map</b>: coverage, clarity, reverb or bass seat by seat.</li></ul>"""),
     ("Logging & reports", """<h2>Logging, schedules and reports</h2>
 <ul><li><b>⏺ Log</b> writes a CSV every 1 s / 10 s / 1 min with Leq, max, peak, LA10/90, dose, markers and the current
 Planning Center item.</li>
@@ -5485,7 +6182,7 @@ class GuideWizard(QtWidgets.QDialog):
                "Monitoring a show": "Show the Session panel", "Hearing dose": "Show the dosimeter",
                "Logging & reports": "Edit the schedule…",
                "Stream Deck (Companion)": "Open Settings…", "NDI & web view": "Open Settings…",
-               "Planning Center": "Show the Planning Center panel"}
+               "Planning Center": "Show the Planning Center panel", "Room acoustics": "Open the Room box"}
 
     def _page(self, i):
         self.stack.setCurrentIndex(i)
@@ -5507,6 +6204,8 @@ class GuideWizard(QtWidgets.QDialog):
             m.edit_schedule()
         elif t in ("Stream Deck (Companion)", "NDI & web view"):
             m.settings()
+        elif t == "Room acoustics":
+            m.show_room()
 
     def _eq_page(self):
         w = QtWidgets.QWidget()
@@ -5590,6 +6289,1680 @@ class GuideWizard(QtWidgets.QDialog):
         self.timer.stop()
         self.eq_noise.stop()
         super().done(r)
+
+
+GRID_EQ = log_grid(20, 20000, 24)           # 1/24-octave points for the full-range response
+GRID_LF = log_grid(15, 300, 48)              # 1/48-octave points for the bass / room-mode view
+
+ROOM_HOWTO = {
+    "start": """<h3>Start here</h3>
+<p>The Room box measures how your room and speakers sound, then tells you in plain words what's good, what's
+not, and what to change. Every tab has its own steps on the left.</p>
+<p><b>You need:</b> your measurement mic (the TM1) on a stand, the computer's output feeding the PA
+(or the board), 20-30 minutes and an <b>empty, quiet room</b> (HVAC and projector fans off if you can).</p>
+<ol>
+<li><b>Calibrate the mic first</b> (Tools → Calibration wizard): load the TM1 cal file, then set the level.</li>
+<li>Put the mic on its stand at <b>ear height of a seated person</b> (about 4 ft / 1.2 m), pointing at the ceiling.</li>
+<li>Above, pick the output that feeds your speakers and press <b>Play steady noise</b>. Bring the PA up until
+the meter reads about <b>85-90 dBA</b> at the mic. Loud, but not painful. <b>Wear ear protection.</b></li>
+<li>Stop the noise, type a seat name (“Mix position”, “Row 3 left”…) and press <b>Measure this seat</b>.
+The room goes quiet for 3 s (background noise), then plays noise for about 17 s. Stay still and quiet.</li>
+<li>Move the mic and repeat for <b>3-6 seats</b> spread around the room (front, back, sides, under the balcony).</li>
+<li>Look through the tabs: each one turns those same measurements into answers.</li>
+</ol>
+<p>Tip: click a seat on the <b>Seat map</b> tab before measuring and the result lands on the map.</p>""",
+    "rt": """<h3>Reverb time (RT60)</h3>
+<p><b>What it is:</b> how long a sound keeps ringing after it stops, measured as the time to fade by 60 dB
+(to one-millionth of its energy). Clap once in an empty sanctuary: that tail is the reverb.</p>
+<p><b>Why it matters:</b> a little reverb makes singing feel full. Too much blurs words and turns
+the band to mush. Bass that rings longer than the mids sounds boomy.</p>
+<h4>With your speakers (best)</h4>
+<ol><li>Do the steps on <b>Start here</b>: every seat you measure feeds this tab.</li>
+<li>Measure at least <b>3 seats</b>, away from walls and not right in front of a speaker. The results are averaged.</li></ol>
+<h4>No PA? Pop a balloon</h4>
+<ol><li>Blow up a big party balloon as far as it goes (bigger = louder = better).</li>
+<li>Stand on the stage, hold it above your head. Mic in the seats, at least 10 ft / 3 m away.</li>
+<li>Pick <b>Balloon pops</b> below, press <b>Listen for pops</b>, then pop it with a pin. Stay silent for
+5 seconds while the sound dies away.</li>
+<li>Do 3-5 pops from different spots. A loud hand clap or a slapstick (two boards) also works, just less well in the bass.</li></ol>
+<h4>Reading the result</h4>
+<p>Each bar is one octave, from deep bass (63 Hz) to sparkle (8 kHz). The shaded strip is the usual range
+for the room style you pick. T30 is the most reliable number; T20 is used when the room is too noisy for T30.
+Yellow bars mean the measurement didn't stand far enough above the background noise: make it louder or
+quieter and try again.</p>""",
+    "eq": """<h3>Room EQ</h3>
+<p><b>What it does:</b> averages the seats you measured, compares them with a target curve, and lists
+the <b>parametric EQ</b> moves (frequency, gain, Q) to dial into your system processor or the main bus EQ.</p>
+<ol><li>Measure 3-6 seats first (<b>Start here</b>). EQing from one seat fixes that seat and breaks the others.</li>
+<li>Pick a <b>target</b>. “Live / worship house curve” (a little extra bass, gently rolled-off top) is a safe start.</li>
+<li>Copy the filters into your processor, one at a time, <b>cuts first</b>.</li>
+<li>Measure the seats again and see the new curve. Then <b>trust your ears</b>: play a song you know well.</li></ol>
+<p><b>Rules of thumb:</b> cut peaks, don't fill holes. A deep, narrow dip is usually two sounds
+cancelling (see Phase): boosting it just burns amp power. Leave anything under about 3 dB alone.</p>""",
+    "bass": """<h3>Bass &amp; room modes</h3>
+<p><b>What it is:</b> below about 200-300 Hz, sound bounces between parallel walls and builds up
+<b>standing waves</b> (room modes): some notes boom and others vanish, depending on where you sit.</p>
+<ol><li>Type the room's <b>length, width and height</b>: the tab lists where modes are expected.</li>
+<li>Measure a few seats (<b>Start here</b>). The graph shows the bass of each seat and the average.</li>
+<li><b>Peaks</b> (booms) that show up at most seats can be cut with the suggested narrow EQ.</li>
+<li><b>Dips</b> can't be fixed with EQ. Move the sub (even 2-3 ft helps), try the sub in a different spot
+or in a corner, or check the sub's delay/polarity on the Phase tab.</li></ol>
+<p>Kick and bass guitar notes that “jump out” on one note and disappear on another are the classic sign.</p>""",
+    "sti": """<h3>Speech clarity (STI)</h3>
+<p><b>What it is:</b> the Speech Transmission Index scores how well words survive the trip from the PA to a
+seat, from 0 (nothing understood) to 1 (perfect). Reverb, echoes and background noise all lower it.</p>
+<p>It's worked out from each seat's measurement (IEC 60268-16, indirect method), so measure seats first.</p>
+<ol><li>Set <b>Speech level</b> to how loud the pastor is at the seats (70 dBA is typical; check the meter
+during a sermon).</li>
+<li>Measure with the room as it will be in a service (HVAC on) to include its noise in the score.</li>
+<li>Read the rating: <b>0.60+ good</b>, 0.45-0.60 fair, below 0.45 poor. Aim for 0.60 or better everywhere,
+at least 0.50.</li></ol>
+<p>This is a solid guide for tuning. For a formal certificate use a dedicated STIPA meter.</p>""",
+    "phase": """<h3>Phase &amp; alignment</h3>
+<p><b>What it is:</b> when two speakers (or a main and a sub) play the same sound, they add up if their waves
+arrive together and <b>cancel</b> if one is late or wired backwards. The result: thin bass, a hole around the
+crossover, or a hollow, phasey sound.</p>
+<ol><li>Pick output <b>A</b> (e.g. the mains) and <b>B</b> (e.g. the sub, or the other side, or a front fill).
+Each needs its own output channel from the computer or board.</li>
+<li>Put the mic at the <b>mix position</b> or the seat that matters most.</li>
+<li>Press <b>Measure A / B / both</b>: it plays A alone, B alone, then both (about 15 s, stay quiet).</li>
+<li>Read the advice: e.g. “Delay the mains by 4.2 ms” or “Flip polarity on B”. Make the change in your
+processor or the board's output delay, then measure again to check the graph.</li></ol>
+<p><b>What one mic can and can't tell you:</b> it shows arrival times, polarity and where the two cancel
+<b>at this seat</b>. Every seat is a different distance from each speaker, so a perfect fix at one seat is a
+compromise elsewhere. Check 2-3 seats and favour the middle of the room.</p>
+<p><b>Echo / comb check</b> (bottom) looks at the last seat you measured for strong late copies of the sound
+(a reflection off the stage lip, a wall or a delayed speaker). Those make the regular, comb-like dips.</p>""",
+    "map": """<h3>Seat map</h3>
+<p>A bird's-eye view of the room with the stage at the top. Click the pew end or seat where the mic is before
+you press <b>Measure this seat</b>; the result lands there and the seat gets its name.</p>
+<h4>Make a map of your room (once)</h4>
+<ol><li>Press <b>＋ New room…</b> and name it (Sanctuary, Chapel…). Start from the example church or an empty room.</li>
+<li>Press <b>🖼 Photo / floor plan…</b> and pick a picture of the room. A fire-exit floor plan or a photo from the
+balcony works best; any photo helps you place things. It's kept small, in ServiceSPL's settings folder on this
+computer, so the app doesn't grow.</li>
+<li>In <b>Edit layout</b>, drag boxes for the <b>Stage</b>, each block of <b>Pews / chairs</b> (it asks how many rows)
+and the <b>Mix position</b>; click to drop <b>Speakers</b>, <b>Subs</b> and <b>Fills</b>. <b>Move</b> drags things;
+right-click deletes. Set the width and depth (one pace ≈ 2.5 ft).</li>
+<li>Press <b>Done editing</b>. Volunteers now just pick the room and click where they're standing.</li></ol>
+<h4>Reading it</h4>
+<p>Colour by <b>level</b> (coverage: within ±3 dB of the mix position is great), <b>speech clarity (STI)</b>,
+<b>reverb</b> or <b>bass</b>. Patterns jump out: a quiet back corner (needs a fill or re-aim), loud front rows
+(speakers aimed too low), boomy seats along the walls.</p>""",
+}
+
+
+def _rt_dict(d):
+    return {int(k): v for k, v in (d or {}).items()}
+
+
+class RoomPlot(QtWidgets.QWidget):
+    """Log-frequency line plot: several curves, shaded ranges and labelled markers."""
+    def __init__(self, xlim=(20, 20000), ylim=(-15, 15), ylabel="dB", empty="Measure a seat to see this graph"):
+        super().__init__()
+        self.xlim, self.ylim, self.ylabel, self.empty = xlim, ylim, ylabel, empty
+        self.series, self.bands, self.markers, self.note = [], [], [], ""
+        self.setMinimumHeight(160)
+
+    def set(self, series, bands=(), markers=(), ylim=None, note=""):
+        self.series, self.bands, self.markers, self.note = list(series), list(bands), list(markers), note
+        if ylim:
+            self.ylim = ylim
+        self.update()
+
+    def paintEvent(self, _):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        r = QtCore.QRectF(self.rect().adjusted(36, 8, -8, -18))
+        p.fillRect(r, QtGui.QColor(T["track"]))
+        f = p.font(); f.setPointSize(8); p.setFont(f)
+        lx0, lx1 = math.log10(self.xlim[0]), math.log10(self.xlim[1])
+        X = lambda fr: r.left() + (math.log10(max(fr, 1e-3)) - lx0) / (lx1 - lx0) * r.width()
+        y0, y1 = self.ylim
+        Y = lambda v: r.bottom() - (min(max(v, y0), y1) - y0) / (y1 - y0) * r.height()
+        for lo, hi, col in self.bands:
+            c = QtGui.QColor(col); c.setAlpha(45)
+            p.fillRect(QtCore.QRectF(X(lo), r.top(), X(hi) - X(lo), r.height()), c)
+        step = 5 if y1 - y0 <= 40 else 10
+        v = math.ceil(y0 / step) * step
+        while v <= y1:
+            p.setPen(QtGui.QPen(QtGui.QColor(T["dim"] if v == 0 else T["grid"]), 1))
+            p.drawLine(QtCore.QPointF(r.left(), Y(v)), QtCore.QPointF(r.right(), Y(v)))
+            p.setPen(QtGui.QColor(T["dim"]))
+            p.drawText(QtCore.QRectF(0, Y(v) - 7, 32, 14), QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, f"{v:g}")
+            v += step
+        for fr in (20, 30, 50, 100, 200, 300, 500, 1000, 2000, 5000, 10000, 20000):
+            if self.xlim[0] <= fr <= self.xlim[1]:
+                p.setPen(QtGui.QPen(QtGui.QColor(T["grid"]), 1, QtCore.Qt.DotLine))
+                p.drawLine(QtCore.QPointF(X(fr), r.top()), QtCore.QPointF(X(fr), r.bottom()))
+                p.setPen(QtGui.QColor(T["dim"]))
+                p.drawText(QtCore.QRectF(X(fr) - 20, r.bottom() + 2, 40, 14), QtCore.Qt.AlignCenter, fmt_hz(fr))
+        if not self.series:
+            p.setPen(QtGui.QColor(T["dim"]))
+            p.drawText(r, QtCore.Qt.AlignCenter | QtCore.Qt.TextWordWrap, self.empty)
+            return
+        p.save(); p.setClipRect(r)
+        for fr, lab, col in self.markers:
+            p.setPen(QtGui.QPen(QtGui.QColor(col), 1, QtCore.Qt.DashLine))
+            p.drawLine(QtCore.QPointF(X(fr), r.top()), QtCore.QPointF(X(fr), r.bottom()))
+            p.drawText(QtCore.QPointF(X(fr) + 3, r.top() + 11), lab)
+        legend = []
+        for s in self.series:
+            grid, vals, col, lab = s[:4]
+            width = s[4] if len(s) > 4 else 2
+            dashed = s[5] if len(s) > 5 else False
+            pen = QtGui.QPen(QtGui.QColor(col), width, QtCore.Qt.DashLine if dashed else QtCore.Qt.SolidLine)
+            p.setPen(pen)
+            path = QtGui.QPainterPath()
+            first = True
+            for fr, v in zip(grid, vals):
+                if not (self.xlim[0] <= fr <= self.xlim[1]) or not np.isfinite(v):
+                    first = True
+                    continue
+                pt = QtCore.QPointF(X(fr), Y(v))
+                path.moveTo(pt) if first else path.lineTo(pt)
+                first = False
+            p.drawPath(path)
+            if lab:
+                legend.append((lab, col, dashed))
+        p.restore()
+        x = r.left() + 8
+        for lab, col, dashed in legend:
+            p.setPen(QtGui.QPen(QtGui.QColor(col), 3, QtCore.Qt.DashLine if dashed else QtCore.Qt.SolidLine))
+            p.drawLine(QtCore.QPointF(x, r.top() + 10), QtCore.QPointF(x + 16, r.top() + 10))
+            p.setPen(QtGui.QColor(T["fg"]))
+            w = p.fontMetrics().horizontalAdvance(lab)
+            p.drawText(QtCore.QPointF(x + 20, r.top() + 14), lab)
+            x += w + 34
+        if self.note:
+            p.setPen(QtGui.QColor(T["dim"]))
+            p.drawText(r.adjusted(0, 0, -6, -4), QtCore.Qt.AlignRight | QtCore.Qt.AlignBottom, self.note)
+
+
+class RtBars(QtWidgets.QWidget):
+    """Reverb time per octave band as bars, with the target range for the room style shaded."""
+    def __init__(self):
+        super().__init__()
+        self.rt, self.target = {}, None
+        self.setMinimumHeight(170)
+
+    def set(self, rt, target):
+        self.rt, self.target = rt or {}, target
+        self.update()
+
+    def paintEvent(self, _):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        r = QtCore.QRectF(self.rect().adjusted(40, 10, -8, -32))
+        p.fillRect(r, QtGui.QColor(T["track"]))
+        f = p.font(); f.setPointSize(8); p.setFont(f)
+        vals = [d.get("rt") or 0 for d in self.rt.values()]
+        top = max(2.0, math.ceil(max(vals + [self.target[1] if self.target else 0]) * 1.15 * 2) / 2)
+        Y = lambda v: r.bottom() - min(v, top) / top * r.height()
+        if self.target:
+            c = QtGui.QColor(T["green"]); c.setAlpha(40)
+            p.fillRect(QtCore.QRectF(r.left(), Y(self.target[1]), r.width(), Y(self.target[0]) - Y(self.target[1])), c)
+            p.setPen(QtGui.QColor(T["green"]))
+            p.drawText(QtCore.QRectF(r.left() + 4, Y(self.target[1]) + 1, r.width() - 8, 14),
+                       QtCore.Qt.AlignRight | QtCore.Qt.AlignTop, "usual range for this room style")
+        st = 0.5 if top <= 4 else 1.0
+        v = 0.0
+        while v <= top + 1e-6:
+            p.setPen(QtGui.QPen(QtGui.QColor(T["grid"]), 1, QtCore.Qt.DotLine))
+            p.drawLine(QtCore.QPointF(r.left(), Y(v)), QtCore.QPointF(r.right(), Y(v)))
+            p.setPen(QtGui.QColor(T["dim"]))
+            p.drawText(QtCore.QRectF(0, Y(v) - 7, 36, 14), QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, f"{v:g} s")
+            v += st
+        n = len(ROOM_BANDS)
+        bw = r.width() / n
+        if not self.rt:
+            p.setPen(QtGui.QColor(T["dim"]))
+            p.drawText(r, QtCore.Qt.AlignCenter | QtCore.Qt.TextWordWrap,
+                       "No reverb measurement yet. Follow the steps on the left.")
+        for i, fc in enumerate(ROOM_BANDS):
+            x0 = r.left() + i * bw
+            p.setPen(QtGui.QColor(T["dim"]))
+            p.drawText(QtCore.QRectF(x0, r.bottom() + 2, bw, 14), QtCore.Qt.AlignCenter, ROOM_BAND_LABELS[i])
+            d = self.rt.get(fc)
+            if not d:
+                continue
+            if not d.get("rt"):
+                p.drawText(QtCore.QRectF(x0, r.bottom() - 18, bw, 16), QtCore.Qt.AlignCenter, "—")
+                continue
+            col = {"good": T["accent"], "ok": T["accent"], "rough": T["yellow"]}.get(d["q"], T["dim"])
+            br = QtCore.QRectF(x0 + bw * 0.18, Y(d["rt"]), bw * 0.64, r.bottom() - Y(d["rt"]))
+            p.fillRect(br, QtGui.QColor(col))
+            p.setPen(QtGui.QColor(T["fg"]))
+            p.drawText(QtCore.QRectF(x0, Y(d["rt"]) - 15, bw, 14), QtCore.Qt.AlignCenter, f"{d['rt']:.2f}")
+        p.setPen(QtGui.QColor(T["dim"]))
+        p.drawText(QtCore.QRectF(r.left(), r.bottom() + 16, r.width(), 14), QtCore.Qt.AlignCenter,
+                   "octave band (Hz) · bass on the left, treble on the right")
+
+
+class StiScale(QtWidgets.QWidget):
+    """0-1 STI scale with the rating bands and a marker for each seat."""
+    def __init__(self):
+        super().__init__()
+        self.marks = []
+        self.setMinimumHeight(54)
+
+    def set(self, marks):
+        self.marks = marks
+        self.update()
+
+    def paintEvent(self, _):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        r = QtCore.QRectF(self.rect().adjusted(8, 18, -8, -16))
+        f = p.font(); f.setPointSize(8); p.setFont(f)
+        bands = [(0, 0.30, T["red"], "Bad"), (0.30, 0.45, "#e8833a", "Poor"), (0.45, 0.60, T["yellow"], "Fair"),
+                 (0.60, 0.75, T["green"], "Good"), (0.75, 1.0, "#2fb67c", "Excellent")]
+        X = lambda v: r.left() + v * r.width()
+        for lo, hi, col, lab in bands:
+            c = QtGui.QColor(col); c.setAlpha(170)
+            p.fillRect(QtCore.QRectF(X(lo), r.top(), X(hi) - X(lo), r.height()), c)
+            p.setPen(QtGui.QColor("#101418"))
+            p.drawText(QtCore.QRectF(X(lo), r.top(), X(hi) - X(lo), r.height()), QtCore.Qt.AlignCenter, lab)
+        p.setPen(QtGui.QColor(T["dim"]))
+        for v in (0, 0.3, 0.45, 0.6, 0.75, 1.0):
+            p.drawText(QtCore.QRectF(X(v) - 15, r.bottom() + 1, 30, 14), QtCore.Qt.AlignCenter, f"{v:g}")
+        for v, lab in self.marks:
+            p.setPen(QtGui.QPen(QtGui.QColor(T["fg"]), 2))
+            p.drawLine(QtCore.QPointF(X(v), r.top() - 3), QtCore.QPointF(X(v), r.bottom() + 1))
+            p.drawText(QtCore.QRectF(X(v) - 60, 0, 120, 16), QtCore.Qt.AlignCenter, lab)
+
+
+# Room layouts for the seat map: sizes in feet, x across the room, y from the stage wall to the back.
+# Item types: stage, pews (a block of rows; each row split into `parts` clickable spots), seat (one spot),
+# speaker / sub / fill (drawn, not clickable), mix (the mix position: clickable), area (a shaded zone),
+# label (text only).
+ROOM_LAYOUTS = {
+    "Example church": {
+        "width": 64, "depth": 96,
+        "items": [
+            {"type": "stage", "x": 8, "y": 0, "w": 48, "h": 18, "label": "Stage"},
+            {"type": "speaker", "x": 9, "y": 19, "label": "Main L"},
+            {"type": "speaker", "x": 55, "y": 19, "label": "Main R"},
+            {"type": "sub", "x": 32, "y": 19, "label": "Sub"},
+            {"type": "fill", "x": 22, "y": 19, "label": "Front fill"},
+            {"type": "fill", "x": 42, "y": 19, "label": "Front fill"},
+            {"type": "pews", "id": "L", "label": "Left", "x": 4, "y": 28, "w": 24, "rows": 12, "pitch": 4.2,
+             "parts": 2},
+            {"type": "pews", "id": "R", "label": "Right", "x": 36, "y": 28, "w": 24, "rows": 12, "pitch": 4.2,
+             "parts": 2},
+            {"type": "label", "x": 32, "y": 50, "label": "Aisle"},
+            {"type": "mix", "x": 27, "y": 82, "w": 10, "h": 6, "label": "Mix position"},
+            {"type": "area", "x": 0, "y": 80, "w": 64, "h": 16, "label": "Under balcony"},
+            {"type": "speaker", "x": 10, "y": 79, "label": "Delay L"},
+            {"type": "speaker", "x": 54, "y": 79, "label": "Delay R"},
+        ],
+    },
+}
+GRID_LAYOUT = "Simple grid"
+PART_NAMES = {1: [""], 2: ["left", "right"], 3: ["left", "center", "right"], 4: ["far left", "left", "right", "far right"]}
+
+
+def layout_spots(lay):
+    """Clickable spots of a layout: [(key, label, (x, y, w, h) in feet)]."""
+    out = []
+    for it in lay.get("items", []):
+        t = it.get("type")
+        if t == "pews":
+            n, parts = int(it.get("rows", 1)), max(1, int(it.get("parts", 1)))
+            names = PART_NAMES.get(parts, [str(i + 1) for i in range(parts)])
+            ph = it.get("pitch", 3.0)
+            for r in range(n):
+                y = it["y"] + r * ph
+                for j in range(parts):
+                    w = it["w"] / parts
+                    lab = f"{it.get('label', '')} pew {r + 1}{(' ' + names[j]) if names[j] else ''}".strip()
+                    out.append((f"{it.get('id', it.get('label', 'P'))}{r + 1}.{j}", lab,
+                                (it["x"] + j * w, y, w, ph * 0.72)))
+        elif t in ("seat", "mix"):
+            out.append((it.get("id", it.get("label", "seat")), it.get("label", "Seat"),
+                        (it["x"], it["y"], it.get("w", 3), it.get("h", 3))))
+    return out
+
+
+class SeatMap(QtWidgets.QWidget):
+    """Bird's-eye seating plan: a simple grid, or a drawn room layout (stage, pews, speakers, mix position).
+    Click a spot to say where the mic is; measured spots are coloured by the chosen metric."""
+    seatClicked = QtCore.Signal(str, str)        # key, label
+    itemDrawn = QtCore.Signal(str, float, float, float, float)     # type, x, y, w, h (feet): edit mode
+    itemDelete = QtCore.Signal(int)                                 # index into layout["items"]
+    itemMoved = QtCore.Signal()
+    RECT_TYPES = ("stage", "pews", "area", "mix", "seat")
+    POINT_TYPES = ("speaker", "sub", "fill", "label")
+
+    def __init__(self):
+        super().__init__()
+        self.rows, self.cols = 8, 10
+        self.layout_data = None                   # None = simple grid
+        self.backdrop = None                      # QImage under the layout (a photo or floor plan)
+        self.edit_tool = None                     # None = measure mode; "move" or an item type = edit mode
+        self._drag = None
+        self.sel = None
+        self.values = {}            # key -> (text, colour, name)
+        self.setMinimumHeight(260)
+        self.setMouseTracking(True)
+        self.setCursor(QtCore.Qt.PointingHandCursor)
+
+    # ---- geometry
+    def _grid_geom(self):
+        r = QtCore.QRectF(self.rect().adjusted(10, 34, -10, -8))
+        return r, r.width() / self.cols, r.height() / self.rows
+
+    def _scale(self):
+        lay = self.layout_data
+        W, D = float(lay.get("width", 60)), float(lay.get("depth", 90))
+        area = QtCore.QRectF(self.rect().adjusted(8, 8, -8, -8))
+        k = min(area.width() / W, area.height() / D)
+        ox = area.left() + (area.width() - W * k) / 2
+        oy = area.top() + (area.height() - D * k) / 2
+        return k, ox, oy, W, D
+
+    def _rect(self, x, y, w, h):
+        k, ox, oy, _, _ = self._scale()
+        return QtCore.QRectF(ox + x * k, oy + y * k, w * k, h * k)
+
+    def to_ft(self, pt):
+        k, ox, oy, W, D = self._scale()
+        return min(max((pt.x() - ox) / k, 0), W), min(max((pt.y() - oy) / k, 0), D)
+
+    @staticmethod
+    def item_box(it):
+        """Bounding box of a layout item in feet."""
+        t = it.get("type")
+        if t == "pews":
+            return it["x"], it["y"], it["w"], it.get("rows", 1) * it.get("pitch", 3.0)
+        if t in SeatMap.POINT_TYPES:
+            return it["x"] - 2.5, it["y"] - 2.5, 5, 5
+        return it["x"], it["y"], it.get("w", 3), it.get("h", 3)
+
+    def _item_at(self, pt):
+        items = (self.layout_data or {}).get("items", [])
+        x, y = self.to_ft(pt)
+        best = None
+        for i, it in enumerate(items):
+            bx, by, bw, bh = self.item_box(it)
+            if bx <= x <= bx + bw and by <= y <= by + bh:
+                if best is None or bw * bh < best[1]:          # the smallest item under the pointer wins
+                    best = (i, bw * bh)
+        return None if best is None else best[0]
+
+    def spots(self):
+        """[(key, label, QRectF)] in widget coordinates."""
+        if self.layout_data is None:
+            r, cw, ch = self._grid_geom()
+            return [(f"g:{rr},{cc}", f"Row {rr + 1} seat {cc + 1}",
+                     QtCore.QRectF(r.left() + cc * cw + 2, r.top() + rr * ch + 2, cw - 4, ch - 4))
+                    for rr in range(self.rows) for cc in range(self.cols)]
+        return [(k, lab, self._rect(*xywh)) for k, lab, xywh in layout_spots(self.layout_data)]
+
+    def _hit(self, pt):
+        for key, lab, rect in self.spots():
+            if rect.contains(pt):
+                return key, lab
+        return None
+
+    def mousePressEvent(self, ev):
+        pt = ev.position()
+        if self.edit_tool and self.layout_data is not None:
+            if ev.button() == QtCore.Qt.RightButton:
+                i = self._item_at(pt)
+                if i is not None:
+                    self.itemDelete.emit(i)
+                return
+            if self.edit_tool == "move":
+                i = self._item_at(pt)
+                if i is not None:
+                    it = self.layout_data["items"][i]
+                    x, y = self.to_ft(pt)
+                    self._drag = ("move", i, x - it["x"], y - it["y"])
+                return
+            x, y = self.to_ft(pt)
+            if self.edit_tool in self.POINT_TYPES:
+                self.itemDrawn.emit(self.edit_tool, x, y, 0, 0)
+            else:
+                self._drag = ("draw", x, y, x, y)
+            return
+        h = self._hit(pt)
+        if h:
+            self.sel = h[0]
+            self.seatClicked.emit(*h)
+            self.update()
+
+    def mouseReleaseEvent(self, ev):
+        d, self._drag = self._drag, None
+        if not d:
+            return
+        if d[0] == "draw":
+            x0, y0, x1, y1 = d[1], d[2], *self.to_ft(ev.position())
+            x, y, w, h = min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)
+            if w < 1.5 or h < 1.5:                       # a click, not a drag: a sensible default size
+                w, h = {"stage": (30, 12), "pews": (20, 30), "area": (30, 15), "mix": (8, 5)}.get(self.edit_tool, (4, 4))
+                x, y = x0 - w / 2, y0 - h / 2
+            self.itemDrawn.emit(self.edit_tool, round(x, 1), round(y, 1), round(w, 1), round(h, 1))
+        else:
+            self.itemMoved.emit()
+        self.update()
+
+    def mouseMoveEvent(self, ev):
+        if self._drag:
+            if self._drag[0] == "draw":
+                self._drag = ("draw", self._drag[1], self._drag[2], *self.to_ft(ev.position()))
+            else:
+                _, i, dx, dy = self._drag
+                x, y = self.to_ft(ev.position())
+                it = self.layout_data["items"][i]
+                it["x"], it["y"] = round(x - dx, 1), round(y - dy, 1)
+            self.update()
+            return
+        if self.edit_tool:
+            self.setToolTip("Drag to move · right-click to delete" if self.edit_tool == "move" else
+                            "Click or drag to place · right-click an item to delete it")
+            return
+        h = self._hit(ev.position())
+        v = self.values.get(h[0]) if h else None
+        self.setToolTip(f"{h[1]}" + (f"\n{v[2]}: {v[0]}" if v else "") if h else "")
+
+    # ---- painting
+    def paintEvent(self, _):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        f = p.font(); f.setPointSize(8); p.setFont(f)
+        if self.layout_data is None:
+            stage = QtCore.QRectF(self.width() * 0.2, 4, self.width() * 0.6, 22)
+            p.setBrush(QtGui.QColor(T["btn"])); p.setPen(QtGui.QColor(T["btn_border"]))
+            p.drawRoundedRect(stage, 6, 6)
+            p.setPen(QtGui.QColor(T["dim"]))
+            p.drawText(stage, QtCore.Qt.AlignCenter, "STAGE")
+        else:
+            self._paint_layout(p)
+        for key, lab, cell in self.spots():
+            v = self.values.get(key)
+            p.setPen(QtCore.Qt.NoPen)
+            empty = QtGui.QColor(T["track"])
+            if self.backdrop is not None and self.layout_data is not None:
+                empty.setAlpha(110)                  # let the photo / floor plan show through
+            p.setBrush(QtGui.QColor(v[1]) if v else empty)
+            p.drawRoundedRect(cell, 3, 3)
+            if self.layout_data is not None and not v:
+                p.setPen(QtGui.QPen(QtGui.QColor(T["grid"]), 1)); p.setBrush(QtCore.Qt.NoBrush)
+                p.drawRoundedRect(cell, 3, 3)
+            if v:
+                p.setPen(QtGui.QColor("#101418"))
+                fb = p.font(); fb.setBold(True); p.setFont(fb)
+                p.drawText(cell, QtCore.Qt.AlignCenter, v[0])
+                fb.setBold(False); p.setFont(fb)
+            if self.sel == key:
+                p.setBrush(QtCore.Qt.NoBrush)
+                p.setPen(QtGui.QPen(QtGui.QColor(T["accent"]), 3))
+                p.drawRoundedRect(cell.adjusted(-1, -1, 1, 1), 4, 4)
+                if not v:
+                    p.drawText(cell, QtCore.Qt.AlignCenter, "🎤")
+
+    def _paint_layout(self, p):
+        k, ox, oy, W, D = self._scale()
+        room = QtCore.QRectF(ox, oy, W * k, D * k)
+        p.setPen(QtGui.QPen(QtGui.QColor(T["btn_border"]), 2)); p.setBrush(QtGui.QColor(T["bg"]))
+        p.drawRect(room)
+        if self.backdrop is not None and not self.backdrop.isNull():
+            p.setOpacity(0.55 if self.edit_tool else 0.35)
+            p.drawImage(room, self.backdrop)
+            p.setOpacity(1.0)
+        if self._drag and self._drag[0] == "draw":
+            _, x0, y0, x1, y1 = self._drag
+            p.setPen(QtGui.QPen(QtGui.QColor(T["accent"]), 2, QtCore.Qt.DashLine)); p.setBrush(QtCore.Qt.NoBrush)
+            p.drawRect(self._rect(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)))
+        dim = QtGui.QColor(T["dim"])
+        for it in self.layout_data.get("items", []):
+            t = it.get("type")
+            if t == "area":
+                c = QtGui.QColor(T["accent"]); c.setAlpha(22)
+                r = self._rect(it["x"], it["y"], it["w"], it["h"])
+                p.fillRect(r, c)
+                p.setPen(dim)
+                p.drawText(r.adjusted(4, 2, -4, -2), QtCore.Qt.AlignLeft | QtCore.Qt.AlignBottom, it.get("label", ""))
+            elif t == "stage":
+                r = self._rect(it["x"], it["y"], it["w"], it["h"])
+                p.setBrush(QtGui.QColor(T["btn"])); p.setPen(QtGui.QColor(T["btn_border"]))
+                p.drawRoundedRect(r, 6, 6)
+                p.setPen(dim)
+                p.drawText(r, QtCore.Qt.AlignCenter, it.get("label", "Stage").upper())
+            elif t == "pews":
+                p.setPen(dim)
+                p.drawText(self._rect(it["x"], it["y"] - 4, it["w"], 4), QtCore.Qt.AlignCenter, it.get("label", ""))
+            elif t == "label":
+                p.setPen(dim)
+                c = self._rect(it["x"], it["y"], 0, 0).topLeft()
+                p.drawText(QtCore.QRectF(c.x() - 60, c.y() - 8, 120, 16), QtCore.Qt.AlignCenter, it.get("label", ""))
+            elif t in ("speaker", "sub", "fill"):
+                c = self._rect(it["x"], it["y"], 0, 0).topLeft()
+                s = max(5.0, k * (2.2 if t == "sub" else 1.6))
+                col = QtGui.QColor({"speaker": T["accent"], "sub": "#b07cf0", "fill": "#3fc1c9"}[t])
+                p.setBrush(col); p.setPen(QtCore.Qt.NoPen)
+                if t == "sub":
+                    p.drawRoundedRect(QtCore.QRectF(c.x() - s, c.y() - s * 0.6, 2 * s, 1.2 * s), 2, 2)
+                else:
+                    tri = QtGui.QPolygonF([QtCore.QPointF(c.x() - s, c.y() - s * 0.6),
+                                           QtCore.QPointF(c.x() + s, c.y() - s * 0.6),
+                                           QtCore.QPointF(c.x(), c.y() + s * 0.8)])
+                    p.drawPolygon(tri)
+                p.setPen(dim)
+                p.drawText(QtCore.QRectF(c.x() - 50, c.y() + s * 0.8, 100, 14), QtCore.Qt.AlignCenter,
+                           it.get("label", ""))
+
+
+class RoomPanel(QtWidgets.QWidget):
+    """Room acoustics: reverb time, room EQ, bass modes, speech clarity, phase / alignment and a seat map,
+    all from short pink-noise measurements made through your own speakers."""
+    LEAD = 3.0             # seconds of silence before the noise: the background-noise measurement
+
+    def __init__(self, main):
+        super().__init__()
+        self.main = main
+        rc = main.cfg.setdefault("room", {})
+        self.rc = rc
+        self.seats = list(rc.get("seats", []))      # measured seats (summaries; impulse responses only in memory)
+        self.irs = {}                                # seat id -> impulse response (this run only)
+        self.pops = []                               # balloon-pop RT results
+        self.phase = None                            # last A / B / both result
+        self.cap = None                              # measurement in progress
+        self.listen = None                           # balloon-pop listening state
+        v = QtWidgets.QVBoxLayout(self); v.setContentsMargins(4, 2, 4, 4); v.setSpacing(6)
+        # ---- measure strip (shared by every tab)
+        box = QtWidgets.QFrame(); box.setObjectName("roommeasure")
+        box.setStyleSheet(f"QFrame#roommeasure {{ border:1px solid {T['btn_border']}; border-radius:8px; }}")
+        hb = QtWidgets.QHBoxLayout(box); hb.setContentsMargins(8, 6, 8, 6)
+        self.noise = NoiseControls(main)
+        self.noise.noise.setCurrentText("Full-band pink (20 Hz - 20 kHz)")
+        self.noise.play_text = "▶  Play steady noise"
+        self.noise.play.setText(self.noise.play_text)
+        self.noise.play.setToolTip("Play steady pink noise to set the PA level (about 85-90 dBA at the mic)")
+        hb.addWidget(self.noise, 3)
+        right = QtWidgets.QGridLayout()
+        self.seat_name = QtWidgets.QLineEdit(); self.seat_name.setPlaceholderText("Seat name, e.g. Mix position")
+        self.seat_pos = QtWidgets.QLabel("Map: not placed")
+        self.seat_pos.setStyleSheet(f"color:{T['dim']}; font-weight:400;")
+        self.meas_btn = QtWidgets.QPushButton("●  Measure this seat")
+        self.meas_btn.setStyleSheet("font-weight:700; padding:6px 14px;")
+        self.meas_btn.clicked.connect(self.measure_seat)
+        self.prog = QtWidgets.QProgressBar(); self.prog.setRange(0, 100); self.prog.setValue(0)
+        self.prog.setTextVisible(False); self.prog.setMaximumHeight(8)
+        self.live = QtWidgets.QLabel("Meter off")
+        self.live.setStyleSheet(f"{MONO} font-weight:400;")
+        right.addWidget(QtWidgets.QLabel("Seat"), 0, 0); right.addWidget(self.seat_name, 0, 1)
+        right.addWidget(self.seat_pos, 1, 1)
+        right.addWidget(self.meas_btn, 2, 0, 1, 2)
+        right.addWidget(self.prog, 3, 0, 1, 2)
+        right.addWidget(self.live, 4, 0, 1, 2)
+        hb.addLayout(right, 2)
+        v.addWidget(box)
+        # ---- tabs
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.setDocumentMode(True)
+        v.addWidget(self.tabs, 1)
+        self._tab_start()
+        self._tab_rt()
+        self._tab_eq()
+        self._tab_bass()
+        self._tab_sti()
+        self._tab_phase()
+        self._tab_map()
+        self.tabs.setCurrentIndex(min(rc.get("tab", 0), self.tabs.count() - 1))
+        self.tabs.currentChanged.connect(lambda i: rc.__setitem__("tab", i))
+        self.timer = QtCore.QTimer(self); self.timer.timeout.connect(self.poll); self.timer.start(100)
+        self.refresh_all()
+
+    # ---------- layout helpers
+    def _howto_tab(self, title, key):
+        """A tab with the how-to steps on the left and a content column on the right."""
+        w = QtWidgets.QWidget()
+        h = QtWidgets.QHBoxLayout(w); h.setContentsMargins(0, 6, 0, 0)
+        sp = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        how = QtWidgets.QTextBrowser(); how.setHtml(ROOM_HOWTO[key]); how.setOpenExternalLinks(True)
+        how.setStyleSheet("font-size:10.5pt;")
+        how.setMinimumWidth(170)
+        sp.addWidget(how)
+        sc = QtWidgets.QScrollArea(); sc.setWidgetResizable(True); sc.setFrameShape(QtWidgets.QFrame.NoFrame)
+        content = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(content); lay.setContentsMargins(6, 0, 2, 0)
+        sc.setWidget(content)
+        sp.addWidget(sc)
+        sp.setStretchFactor(0, 2); sp.setStretchFactor(1, 5)
+        sp.setSizes([280, 700])
+        h.addWidget(sp)
+        self.tabs.addTab(w, title)
+        return lay
+
+    @staticmethod
+    def _tips_label():
+        l = QtWidgets.QLabel(); l.setWordWrap(True); l.setTextFormat(QtCore.Qt.RichText)
+        l.setStyleSheet("font-weight:400; font-size:10.5pt;")
+        return l
+
+    @staticmethod
+    def _tips_html(lines):
+        col = {"✓": T["green"], "⚠": T["yellow"], "ℹ": T["accent"], "✗": T["red"]}
+        return "".join(f"<p style='margin:3px 0'><span style='color:{col.get(i, T['fg'])}; font-weight:700'>{i}</span>"
+                       f"&nbsp; {t}</p>" for i, t in lines)
+
+    def _big(self, text="—"):
+        l = QtWidgets.QLabel(text)
+        l.setStyleSheet(f"font-size:20pt; font-weight:700; {MONO}")
+        return l
+
+    # ---------- tabs
+    def _tab_start(self):
+        lay = self._howto_tab("Start here", "start")
+        lay.addWidget(QtWidgets.QLabel("Seats measured"))
+        self.seat_list = QtWidgets.QTreeWidget()
+        self.seat_list.setHeaderLabels(["Seat", "When", "Level", "Reverb (mid)", "Speech (STI)", "Noise floor"])
+        self.seat_list.setRootIsDecorated(False)
+        self.seat_list.setMinimumHeight(150)
+        lay.addWidget(self.seat_list, 1)
+        row = QtWidgets.QHBoxLayout()
+        dl = QtWidgets.QPushButton("Delete selected"); dl.clicked.connect(self.delete_seat)
+        clr = QtWidgets.QPushButton("Clear all"); clr.clicked.connect(self.clear_seats)
+        ex = QtWidgets.QPushButton("Export CSV…"); ex.clicked.connect(self.export_csv)
+        row.addWidget(dl); row.addWidget(clr); row.addStretch(); row.addWidget(ex)
+        lay.addLayout(row)
+        self.start_tips = self._tips_label()
+        lay.addWidget(self.start_tips)
+
+    def _tab_rt(self):
+        lay = self._howto_tab("Reverb (RT60)", "rt")
+        row = QtWidgets.QHBoxLayout()
+        self.rt_src = QtWidgets.QComboBox(); self.rt_src.addItems(["Seat measurements (speakers)", "Balloon pops"])
+        self.rt_src.currentIndexChanged.connect(self.refresh_rt)
+        self.rt_style = QtWidgets.QComboBox(); self.rt_style.addItems(list(RT_STYLES))
+        self.rt_style.setCurrentText(self.rc.get("style", list(RT_STYLES)[0]))
+        self.rt_style.currentTextChanged.connect(lambda t: (self.rc.__setitem__("style", t), self.refresh_rt()))
+        row.addWidget(QtWidgets.QLabel("From")); row.addWidget(self.rt_src)
+        row.addSpacing(12); row.addWidget(QtWidgets.QLabel("Room style")); row.addWidget(self.rt_style, 1)
+        lay.addLayout(row)
+        prow = QtWidgets.QHBoxLayout()
+        self.pop_btn = QtWidgets.QPushButton("🎈  Listen for pops"); self.pop_btn.setCheckable(True)
+        self.pop_btn.clicked.connect(self.toggle_listen)
+        self.pop_sim = QtWidgets.QPushButton("Simulate a pop"); self.pop_sim.clicked.connect(self.sim_pop)
+        self.pop_lbl = QtWidgets.QLabel("")
+        self.pop_lbl.setStyleSheet("font-weight:400;")
+        pclr = QtWidgets.QPushButton("Clear pops"); pclr.clicked.connect(lambda: (self.pops.clear(), self.refresh_rt()))
+        prow.addWidget(self.pop_btn); prow.addWidget(self.pop_sim); prow.addWidget(self.pop_lbl, 1); prow.addWidget(pclr)
+        self.pop_row = QtWidgets.QWidget(); self.pop_row.setLayout(prow)
+        lay.addWidget(self.pop_row)
+        top = QtWidgets.QHBoxLayout()
+        self.rt_big = self._big()
+        sub = QtWidgets.QLabel("mid-range reverb time\n(500 Hz - 1 kHz)"); sub.setStyleSheet(f"color:{T['dim']}; font-weight:400;")
+        top.addWidget(self.rt_big); top.addWidget(sub); top.addStretch()
+        lay.addLayout(top)
+        self.rt_bars = RtBars()
+        lay.addWidget(self.rt_bars, 1)
+        self.rt_table = QtWidgets.QLabel(); self.rt_table.setTextFormat(QtCore.Qt.RichText)
+        self.rt_table.setStyleSheet("font-weight:400;")
+        lay.addWidget(self.rt_table)
+        self.rt_tips = self._tips_label()
+        lay.addWidget(self.rt_tips)
+
+    def _tab_eq(self):
+        lay = self._howto_tab("Room EQ", "eq")
+        row = QtWidgets.QHBoxLayout()
+        self.eq_target = QtWidgets.QComboBox(); self.eq_target.addItems(list(EQ_TARGETS))
+        self.eq_target.setCurrentText(self.rc.get("target", "Live / worship house curve"))
+        self.eq_max = QtWidgets.QSpinBox(); self.eq_max.setRange(1, 16); self.eq_max.setValue(self.rc.get("max_filters", 8))
+        self.eq_boost = QtWidgets.QDoubleSpinBox(); self.eq_boost.setRange(0, 6); self.eq_boost.setDecimals(1)
+        self.eq_boost.setSuffix(" dB"); self.eq_boost.setValue(self.rc.get("max_boost", 3.0))
+        row.addWidget(QtWidgets.QLabel("Target")); row.addWidget(self.eq_target, 1)
+        row.addWidget(QtWidgets.QLabel("Filters")); row.addWidget(self.eq_max)
+        row.addWidget(QtWidgets.QLabel("Max boost")); row.addWidget(self.eq_boost)
+        for w in (self.eq_target,):
+            w.currentTextChanged.connect(self.refresh_eq)
+        self.eq_max.valueChanged.connect(self.refresh_eq); self.eq_boost.valueChanged.connect(self.refresh_eq)
+        lay.addLayout(row)
+        self.eq_plot = RoomPlot(ylim=(-15, 15), empty="Measure 3-6 seats to see the room's average response here")
+        lay.addWidget(self.eq_plot, 1)
+        self.eq_table = QtWidgets.QTreeWidget()
+        self.eq_table.setHeaderLabels(["#", "Type", "Frequency", "Gain", "Q", "Why"])
+        self.eq_table.setRootIsDecorated(False); self.eq_table.setMinimumHeight(120)
+        lay.addWidget(self.eq_table)
+        r2 = QtWidgets.QHBoxLayout()
+        cp = QtWidgets.QPushButton("Copy filters as text"); cp.clicked.connect(self.copy_eq)
+        r2.addStretch(); r2.addWidget(cp)
+        lay.addLayout(r2)
+        self.eq_tips = self._tips_label()
+        lay.addWidget(self.eq_tips)
+
+    def _tab_bass(self):
+        lay = self._howto_tab("Bass && modes", "bass")
+        row = QtWidgets.QHBoxLayout()
+        dims = self.rc.get("dims", [80.0, 50.0, 20.0])
+        self.dim = []
+        for lab, val in zip(("Length", "Width", "Height"), dims):
+            sb = QtWidgets.QDoubleSpinBox(); sb.setRange(5, 500); sb.setDecimals(1); sb.setValue(val)
+            sb.valueChanged.connect(self.refresh_bass)
+            row.addWidget(QtWidgets.QLabel(lab)); row.addWidget(sb)
+            self.dim.append(sb)
+        self.dim_unit = QtWidgets.QComboBox(); self.dim_unit.addItems(["ft", "m"])
+        self.dim_unit.setCurrentText(self.rc.get("units", "ft"))
+        self.dim_unit.currentTextChanged.connect(self.refresh_bass)
+        row.addWidget(self.dim_unit); row.addStretch()
+        lay.addLayout(row)
+        self.bass_plot = RoomPlot(xlim=(20, 300), ylim=(-20, 15),
+                                  empty="Measure a few seats to see the bass response here")
+        lay.addWidget(self.bass_plot, 1)
+        self.bass_tips = self._tips_label()
+        lay.addWidget(self.bass_tips)
+        self.mode_lbl = QtWidgets.QLabel(); self.mode_lbl.setWordWrap(True)
+        self.mode_lbl.setStyleSheet(f"color:{T['dim']}; font-weight:400;")
+        lay.addWidget(self.mode_lbl)
+
+    def _tab_sti(self):
+        lay = self._howto_tab("Speech (STI)", "sti")
+        row = QtWidgets.QHBoxLayout()
+        self.sti_level = QtWidgets.QDoubleSpinBox(); self.sti_level.setRange(50, 95); self.sti_level.setDecimals(0)
+        self.sti_level.setSuffix(" dBA"); self.sti_level.setValue(self.rc.get("speech_level", 70))
+        self.sti_level.valueChanged.connect(self.refresh_sti)
+        row.addWidget(QtWidgets.QLabel("Speech level at the seats")); row.addWidget(self.sti_level); row.addStretch()
+        lay.addLayout(row)
+        top = QtWidgets.QHBoxLayout()
+        self.sti_big = self._big()
+        self.sti_sub = QtWidgets.QLabel("average STI"); self.sti_sub.setStyleSheet(f"color:{T['dim']}; font-weight:400;")
+        top.addWidget(self.sti_big); top.addWidget(self.sti_sub); top.addStretch()
+        lay.addLayout(top)
+        self.sti_scale = StiScale()
+        lay.addWidget(self.sti_scale)
+        self.sti_table = QtWidgets.QTreeWidget()
+        self.sti_table.setHeaderLabels(["Seat", "STI", "Rating", "Weakest band", "Speech vs noise"])
+        self.sti_table.setRootIsDecorated(False); self.sti_table.setMinimumHeight(110)
+        lay.addWidget(self.sti_table, 1)
+        self.sti_tips = self._tips_label()
+        lay.addWidget(self.sti_tips)
+
+    def _tab_phase(self):
+        lay = self._howto_tab("Phase && alignment", "phase")
+        g = QtWidgets.QGridLayout()
+        self.ph_a = QtWidgets.QComboBox(); self.ph_a.addItems(SPEAKER_CHANNELS)
+        self.ph_b = QtWidgets.QComboBox(); self.ph_b.addItems(SPEAKER_CHANNELS)
+        self.ph_a.setCurrentText(self.rc.get("ph_a", "Left only")); self.ph_b.setCurrentText(self.rc.get("ph_b", "Output 3"))
+        self.ph_an = QtWidgets.QLineEdit(self.rc.get("ph_an", "Mains")); self.ph_bn = QtWidgets.QLineEdit(self.rc.get("ph_bn", "Sub"))
+        g.addWidget(QtWidgets.QLabel("A"), 0, 0); g.addWidget(self.ph_a, 0, 1); g.addWidget(self.ph_an, 0, 2)
+        g.addWidget(QtWidgets.QLabel("B"), 1, 0); g.addWidget(self.ph_b, 1, 1); g.addWidget(self.ph_bn, 1, 2)
+        self.ph_btn = QtWidgets.QPushButton("●  Measure A / B / both"); self.ph_btn.setStyleSheet("font-weight:700;")
+        self.ph_btn.clicked.connect(self.measure_phase)
+        g.addWidget(self.ph_btn, 0, 3, 2, 1)
+        g.setColumnStretch(2, 1)
+        lay.addLayout(g)
+        self.ph_plot = RoomPlot(xlim=(20, 2000), ylim=(-30, 10), empty="Measure A / B / both to compare them here")
+        lay.addWidget(self.ph_plot, 1)
+        self.ph_tips = self._tips_label()
+        lay.addWidget(self.ph_tips)
+        hdr = QtWidgets.QLabel("Echo / comb check (last seat measured)")
+        lay.addWidget(hdr)
+        self.echo_tips = self._tips_label()
+        lay.addWidget(self.echo_tips)
+
+    def _tab_map(self):
+        lay = self._howto_tab("Seat map", "map")
+        row = QtWidgets.QHBoxLayout()
+        self.map_room = QtWidgets.QComboBox()
+        self.map_room.setToolTip("Which room's seating plan to show and measure in")
+        self.map_room.currentTextChanged.connect(self.set_layout)
+        self.map_metric = QtWidgets.QComboBox()
+        self.map_metric.addItems(["Level vs. mix position", "Speech clarity (STI)", "Reverb time (mid)", "Bass vs. mids"])
+        self.map_metric.currentIndexChanged.connect(self.refresh_map)
+        self.map_rows = QtWidgets.QSpinBox(); self.map_rows.setRange(2, 30); self.map_rows.setValue(self.rc.get("rows", 8))
+        self.map_cols = QtWidgets.QSpinBox(); self.map_cols.setRange(2, 30); self.map_cols.setValue(self.rc.get("cols", 10))
+        for sb in (self.map_rows, self.map_cols):
+            sb.valueChanged.connect(self.refresh_map)
+        row.addWidget(QtWidgets.QLabel("Room")); row.addWidget(self.map_room, 2)
+        row.addWidget(QtWidgets.QLabel("Colour by")); row.addWidget(self.map_metric, 2)
+        self.grid_box = QtWidgets.QWidget()
+        gb = QtWidgets.QHBoxLayout(self.grid_box); gb.setContentsMargins(0, 0, 0, 0)
+        gb.addWidget(QtWidgets.QLabel("Rows")); gb.addWidget(self.map_rows)
+        gb.addWidget(QtWidgets.QLabel("Columns")); gb.addWidget(self.map_cols)
+        row.addWidget(self.grid_box)
+        lay.addLayout(row)
+        # room-layout tools: new room, photo / floor plan backdrop, edit mode with item palette
+        r2 = QtWidgets.QHBoxLayout()
+        new = QtWidgets.QPushButton("＋ New room…"); new.clicked.connect(self.new_room)
+        self.photo_btn = QtWidgets.QPushButton("🖼  Photo / floor plan…"); self.photo_btn.clicked.connect(self.load_backdrop)
+        self.edit_btn = QtWidgets.QPushButton("✎  Edit layout"); self.edit_btn.setCheckable(True)
+        self.edit_btn.toggled.connect(self.toggle_edit)
+        self.del_room_btn = QtWidgets.QPushButton("Delete room"); self.del_room_btn.clicked.connect(self.delete_room)
+        for w in (new, self.photo_btn, self.edit_btn, self.del_room_btn):
+            r2.addWidget(w)
+        r2.addStretch()
+        lay.addLayout(r2)
+        self.edit_bar = QtWidgets.QWidget()
+        eb = FlowLayout(self.edit_bar)          # wraps onto a second line in a narrow window
+        self.tool_grp = QtWidgets.QButtonGroup(self)
+        for key, text, tip in (("move", "✥ Move", "Drag things around. Right-click deletes."),
+                               ("stage", "Stage", "Drag a box where the stage is"),
+                               ("pews", "Pews / chairs", "Drag a box over a block of pews or chair rows"),
+                               ("mix", "Mix position", "Drag a box where the sound desk is"),
+                               ("seat", "Single seat", "Click a spot you want to measure (a balcony seat, a corner)"),
+                               ("speaker", "Speaker", "Click where a main or delay speaker hangs"),
+                               ("sub", "Sub", "Click where a subwoofer sits"),
+                               ("fill", "Fill", "Click where a front fill or side fill is"),
+                               ("area", "Zone", "Drag a shaded zone (balcony, overflow, lobby)"),
+                               ("label", "Text", "Click to add a label (Aisle, Balcony, Door)")):
+            b = QtWidgets.QPushButton(text); b.setCheckable(True); b.setToolTip(tip)
+            b.setProperty("tool", key)
+            self.tool_grp.addButton(b)
+            eb.addWidget(b)
+        self.tool_grp.buttonClicked.connect(lambda b: setattr(self.map, "edit_tool", b.property("tool")))
+        self.room_w = QtWidgets.QDoubleSpinBox(); self.room_w.setRange(10, 500); self.room_w.setSuffix(" ft wide")
+        self.room_d = QtWidgets.QDoubleSpinBox(); self.room_d.setRange(10, 500); self.room_d.setSuffix(" ft deep")
+        for sb in (self.room_w, self.room_d):
+            sb.setDecimals(0)
+            sb.valueChanged.connect(self.room_size_changed)
+        eb.addWidget(self.room_w); eb.addWidget(self.room_d)
+        lay.addWidget(self.edit_bar)
+        self.edit_bar.hide()
+        self.map = SeatMap()
+        self.map.seatClicked.connect(self.place_seat)
+        self.map.itemDrawn.connect(self.add_layout_item)
+        self.map.itemDelete.connect(self.delete_layout_item)
+        self.map.itemMoved.connect(self.save_layouts)
+        lay.addWidget(self.map, 1)
+        self.map_tips = self._tips_label()
+        lay.addWidget(self.map_tips)
+        self.fill_rooms(self.rc.get("layout", "Example church"))
+
+    # ---------- room layouts
+    def user_layouts(self):
+        return self.rc.setdefault("layouts", {})
+
+    def all_layouts(self):
+        d = dict(ROOM_LAYOUTS)
+        d.update(self.user_layouts())
+        return d
+
+    def fill_rooms(self, want=None):
+        self.map_room.blockSignals(True)
+        self.map_room.clear()
+        self.map_room.addItems(list(self.user_layouts()) + list(ROOM_LAYOUTS) + [GRID_LAYOUT])
+        i = self.map_room.findText(want or "")
+        self.map_room.setCurrentIndex(i if i >= 0 else 0)
+        self.map_room.blockSignals(False)
+        self.set_layout(self.map_room.currentText())
+
+    def cur_layout_name(self):
+        return self.map_room.currentText() or GRID_LAYOUT
+
+    def set_layout(self, name):
+        self.rc["layout"] = name
+        lay = self.all_layouts().get(name)
+        mine = name in self.user_layouts()
+        self.map.layout_data = lay
+        self.map.backdrop = None
+        if lay and lay.get("backdrop"):
+            img = QtGui.QImage(os.path.join(CFG_DIR, "rooms", lay["backdrop"]))
+            self.map.backdrop = None if img.isNull() else img
+        self.grid_box.setVisible(lay is None)
+        for w in (self.photo_btn, self.edit_btn, self.del_room_btn):
+            w.setEnabled(mine)
+            w.setToolTip("" if mine else "Built-in rooms can't be changed: press ＋ New room… to make your own")
+        if not mine and self.edit_btn.isChecked():
+            self.edit_btn.setChecked(False)
+        if lay:
+            for sb, k in ((self.room_w, "width"), (self.room_d, "depth")):
+                sb.blockSignals(True); sb.setValue(lay.get(k, 60)); sb.blockSignals(False)
+        self.map.sel = None
+        self.cur_pos = None
+        self.seat_pos.setText("Map: not placed")
+        self.refresh_map()
+
+    def save_layouts(self):
+        self.rc["layouts"] = self.user_layouts()
+        self.main.save_cfg()
+        self.refresh_map()
+
+    def new_room(self):
+        names = list(self.user_layouts())
+        name = get_text(self, "New room", "Room name (e.g. Sanctuary, Chapel, Youth room):",
+                        f"Room {len(names) + 1}")
+        if not name:
+            return
+        name = name.strip()[:40]
+        if name in self.all_layouts():
+            message(self, "warn", APP_NAME, "There's already a room with that name.")
+            return
+        start = ask_box(self, "New room", "Start from the example church layout (then move things around), "
+                                          "or from an empty room?",
+                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
+        base = copy.deepcopy(ROOM_LAYOUTS["Example church"]) if start == QtWidgets.QMessageBox.Yes else \
+            {"width": 60, "depth": 90, "items": []}
+        self.user_layouts()[name] = base
+        self.save_layouts()
+        self.fill_rooms(name)
+        self.edit_btn.setChecked(True)
+
+    def delete_room(self):
+        name = self.cur_layout_name()
+        if name not in self.user_layouts():
+            return
+        if not ask_yes(self, APP_NAME, f"Delete the room “{name}”? Its measured seats stay in the list.",
+                       default_yes=False):
+            return
+        lay = self.user_layouts().pop(name)
+        if lay.get("backdrop"):
+            try:
+                os.remove(os.path.join(CFG_DIR, "rooms", lay["backdrop"]))
+            except OSError:
+                pass
+        self.save_layouts()
+        self.fill_rooms()
+
+    def load_backdrop(self):
+        name = self.cur_layout_name()
+        lay = self.user_layouts().get(name)
+        if lay is None:
+            return
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Photo or floor plan of the room", os.path.expanduser("~"),
+                                                        "Images (*.png *.jpg *.jpeg *.heic *.bmp *.gif *.webp)")
+        if not path:
+            return
+        img = QtGui.QImage(path)
+        if img.isNull():
+            message(self, "warn", APP_NAME, "Couldn't open that picture. Try saving it as a JPEG or PNG first.")
+            return
+        # keep it small: a 1600 px JPEG in the settings folder, never inside the app
+        if max(img.width(), img.height()) > 1600:
+            img = img.scaled(1600, 1600, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+        os.makedirs(os.path.join(CFG_DIR, "rooms"), exist_ok=True)
+        fn = re.sub(r"[^A-Za-z0-9_-]+", "_", name) + f"_{int(time.time())}.jpg"
+        img.save(os.path.join(CFG_DIR, "rooms", fn), "JPG", 85)
+        old = lay.get("backdrop")
+        if old and old != fn:
+            try:
+                os.remove(os.path.join(CFG_DIR, "rooms", old))
+            except OSError:
+                pass
+        lay["backdrop"] = fn
+        # match the room's shape to the picture so it isn't stretched
+        lay["depth"] = round(lay.get("width", 60) * img.height() / max(img.width(), 1))
+        self.save_layouts()
+        self.set_layout(name)
+        self.edit_btn.setChecked(True)
+
+    def toggle_edit(self, on):
+        self.edit_bar.setVisible(on)
+        if on:
+            b = self.tool_grp.buttons()[0]
+            b.setChecked(True)
+            self.map.edit_tool = "move"
+        else:
+            self.map.edit_tool = None
+            self.save_layouts()
+        self.edit_btn.setText("✓  Done editing" if on else "✎  Edit layout")
+        self.refresh_map()
+
+    def room_size_changed(self, *_):
+        lay = self.user_layouts().get(self.cur_layout_name())
+        if lay is not None:
+            lay["width"], lay["depth"] = self.room_w.value(), self.room_d.value()
+            self.map.update()
+
+    def add_layout_item(self, kind, x, y, w, h):
+        lay = self.user_layouts().get(self.cur_layout_name())
+        if lay is None:
+            return
+        it = dict(type=kind, x=x, y=y)
+        if kind in SeatMap.RECT_TYPES:
+            it.update(w=w, h=h)
+        if kind == "pews":
+            d = QtWidgets.QDialog(self); d.setWindowTitle("Pews / chairs")
+            f = QtWidgets.QFormLayout(d)
+            nm = QtWidgets.QLineEdit(["Left", "Center", "Right", "Balcony", "Side"][
+                min(4, sum(1 for i in lay["items"] if i["type"] == "pews"))])
+            rows = QtWidgets.QSpinBox(); rows.setRange(1, 60); rows.setValue(max(1, round(h / 3.5)))
+            parts = QtWidgets.QComboBox(); parts.addItems(["1 (one spot per row)", "2 (left / right end)",
+                                                           "3 (left / center / right)", "4"])
+            parts.setCurrentIndex(1 if w < 30 else 2)
+            f.addRow("Section name", nm); f.addRow("Rows in this block", rows)
+            f.addRow("Measuring spots per row", parts)
+            bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+            bb.accepted.connect(d.accept); bb.rejected.connect(d.reject)
+            f.addRow(bb)
+            if not exec_in_window(d):
+                return
+            n = rows.value()
+            ids = {i.get("id") for i in lay["items"]}
+            base = re.sub(r"[^A-Za-z]", "", nm.text())[:3] or "P"
+            pid, k = base, 2
+            while pid in ids:
+                pid, k = f"{base}{k}", k + 1
+            it.update(id=pid, label=nm.text().strip() or "Pews", rows=n, pitch=round(h / n, 2),
+                      parts=parts.currentIndex() + 1)
+            it.pop("h", None)
+        elif kind in ("speaker", "sub", "fill", "label"):
+            default = {"speaker": "Main", "sub": "Sub", "fill": "Fill", "label": "Aisle"}[kind]
+            txt = get_text(self, "Label", "Name it (shows on the map):", default)
+            if txt is None:
+                return
+            it["label"] = txt.strip()[:24]
+        elif kind == "stage":
+            it["label"] = "Stage"
+        elif kind == "mix":
+            it.update(label="Mix position", id=f"mix{sum(1 for i in lay['items'] if i['type'] == 'mix') + 1}")
+        elif kind == "seat":
+            txt = get_text(self, "Seat", "Name this spot (e.g. Balcony front, Overflow):", "Seat")
+            if txt is None:
+                return
+            it.update(label=txt.strip()[:30], id=f"seat{int(time.time() * 1000) % 10 ** 8}")
+        elif kind == "area":
+            txt = get_text(self, "Zone", "Name the zone (e.g. Balcony, Overflow):", "Balcony")
+            if txt is None:
+                return
+            it["label"] = txt.strip()[:30]
+        lay["items"].append(it)
+        self.save_layouts()
+
+    def delete_layout_item(self, i):
+        lay = self.user_layouts().get(self.cur_layout_name())
+        if lay is None or not (0 <= i < len(lay["items"])):
+            return
+        it = lay["items"][i]
+        if ask_yes(self, APP_NAME, f"Delete {it.get('label') or it['type']} from the layout?", default_yes=True):
+            del lay["items"][i]
+            self.save_layouts()
+
+    # ---------- seat placement
+    def place_seat(self, key, label):
+        self.cur_pos = (self.cur_layout_name(), key)
+        self.seat_pos.setText(f"Map: {label} ({self.cur_layout_name()})")
+        self.seat_name.setText(label)
+
+    # ---------- measuring
+    def _ensure_running(self):
+        if not self.main.running():
+            self.main.run_btn.click()
+        return self.main.running() and self.main.engine is not None
+
+    def _start_capture(self, kind, groups, period_pow):
+        """groups: list of channel lists; sections: which groups play in each section."""
+        if self.listen is not None:
+            self.toggle_listen(False)
+        if self.cap is not None:
+            return
+        if not self._ensure_running():
+            message(self, "warn", APP_NAME, "Turn the meter ON (and pick your mic in Settings) first.")
+            return
+        nc = self.noise
+        nc.stop()
+        union = sorted({c for g in groups for c in g})
+        player = self.main.noise_player
+        try:
+            fs_out = player.open(nc.out.currentData(), union)
+        except Exception as ex:
+            message(self, "error", APP_NAME, f"Could not open the output:\n{ex}")
+            return
+        P = int(period_pow * fs_out / 48000)
+        P = 2 ** int(round(math.log2(P)))
+        ref = pink_period(fs_out, P, nc.level.value())
+        if kind == "seat":
+            sections = [[1] * len(union)]
+        else:
+            ga, gb = set(groups[0]), set(groups[1])
+            sections = [[1 if c in ga else 0 for c in union], [1 if c in gb else 0 for c in union],
+                        [1 if c in ga | gb else 0 for c in union]]
+        per = np.tile(ref, 3)
+        lead = np.zeros((int(self.LEAD * fs_out), len(union)), np.float32)
+        parts = [lead] + [np.outer(per, np.array(sec, np.float32)) for sec in sections] + \
+                [np.zeros((int(0.3 * fs_out), len(union)), np.float32)]
+        buf = np.concatenate(parts).astype(np.float32)
+        if len(union) == 1:
+            buf = buf[:, 0].copy()
+        player.owner = nc
+        player.set_buffer(buf, once=True)
+        if self.main.sim is not None:
+            self.main.sim.inject = player if nc.out.currentData() is None else None
+            if kind == "seat":                       # simulator: every seat sounds a little different
+                self.main.sim.room = SimRoom(self.main.sim.fs, seed=6 + len(self.seats))
+            elif self.main.sim.room is not None:
+                self.main.sim.room.state = {}        # no leftover tail from the last measurement
+        e = self.main.engine
+        e.rec = []
+        self.cap = dict(kind=kind, ref=ref, P=P, fs_out=fs_out, n_sec=len(sections), engine=e,
+                        t0=time.time(), total=len(buf) / fs_out, done_at=None,
+                        name=self.seat_name.text().strip() or f"Seat {len(self.seats) + 1}",
+                        pos=getattr(self, "cur_pos", None))
+        self.meas_btn.setEnabled(False); self.ph_btn.setEnabled(False)
+
+    def measure_seat(self):
+        self._start_capture("seat", [self.noise.channels()], ROOM_P_ROOM)
+
+    def measure_phase(self):
+        self.rc.update(ph_a=self.ph_a.currentText(), ph_b=self.ph_b.currentText(),
+                       ph_an=self.ph_an.text(), ph_bn=self.ph_bn.text())
+        a, b = speaker_chs(self.ph_a.currentText()), speaker_chs(self.ph_b.currentText())
+        if set(a) & set(b):
+            message(self, "warn", APP_NAME, "A and B must be different outputs (e.g. Left only and Output 3).")
+            return
+        self._start_capture("phase", [a, b], ROOM_P_PHASE)
+
+    def _finish_capture(self):
+        c, self.cap = self.cap, None
+        e = c["engine"]
+        blocks, e.rec = e.rec or [], None
+        player = self.main.noise_player
+        player.stop()
+        if self.main.sim is not None and self.main.sim.inject is player:
+            self.main.sim.inject = None
+        self.meas_btn.setEnabled(True); self.ph_btn.setEnabled(True)
+        self.prog.setValue(0)
+        if not blocks:
+            return
+        y = np.concatenate(blocks)
+        fs = c["fs_out"]
+        if e.fs != fs:
+            g = math.gcd(int(e.fs), int(fs))
+            y = signal.resample_poly(y, fs // g, e.fs // g)
+        P = c["P"]
+        on = find_onset(y, fs, self.LEAD)
+        hs = []
+        for k in range(c["n_sec"]):
+            s0 = on + (3 * k + 1) * P
+            h = periodic_ir(y, c["ref"].astype(float), [s0, s0 + P], fs)
+            if h is None:
+                message(self, "warn", APP_NAME, "The recording was too short. Try again.")
+                return
+            hs.append(h)
+        pk = int(np.argmax(np.max(np.abs(np.array(hs)), axis=0)))
+        hs = [roll_to_peak(h, fs, 0.01, pk)[0] for h in hs]
+        off = e.offset
+        bg = y[int(0.3 * fs):max(int(0.3 * fs) + fs // 4, on - int(0.2 * fs))]
+        sig = y[on + P:on + 3 * P]
+        if c["kind"] == "phase":
+            self.analyze_phase(hs, fs)
+        else:
+            # drop the end: the band-limit filter's pre-ringing wraps around there and would read as noise
+            self.add_seat(c, hs[0][:int(0.9 * P)], fs, bg, sig, off)
+
+    def add_seat(self, c, h, fs, bg, sig, off):
+        bg_oct, sig_oct = band_levels(bg, fs, off), band_levels(sig, fs, off)
+        rt = rt_from_ir(h, fs)
+        resp = smooth_response(h, fs, 6, GRID_EQ)
+        lf = smooth_response(h, fs, 24, GRID_LF)
+        mtf = [mtf_from_ir(h, fs, fc).tolist() for fc in STI_BANDS]
+        sid = f"s{int(time.time() * 1000)}"
+        seat = dict(id=sid, name=c["name"], room=c["pos"][0] if c["pos"] else None,
+                    pos=c["pos"][1] if c["pos"] else None,
+                    time=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    laeq=weighted_leq(sig, fs, off, "A"), lceq=weighted_leq(sig, fs, off, "C"),
+                    bg_a=weighted_leq(bg, fs, off, "A"),
+                    bg_oct={str(k): v for k, v in bg_oct.items()}, sig_oct={str(k): v for k, v in sig_oct.items()},
+                    rt={str(k): v for k, v in rt.items()}, resp=np.round(resp, 2).tolist(),
+                    lf=np.round(lf, 2).tolist(), mtf=mtf, echoes=echo_check(h, fs))
+        self.irs[sid] = (h, fs)
+        self.seats.append(seat)
+        self.rc["seats"] = self.seats
+        self.seat_name.clear()
+        self.cur_pos = None
+        self.seat_pos.setText("Map: not placed")
+        self.map.sel = None
+        self.main.add_event(f"Room: measured {seat['name']}")
+        self.refresh_all()
+
+    # ---------- balloon pops
+    def toggle_listen(self, on):
+        if on:
+            if self.cap is not None or not self._ensure_running():
+                self.pop_btn.setChecked(False)
+                return
+            self.main.engine.rec = []
+            if self.main.sim is not None:
+                self.main.sim.quiet = True
+            self.listen = dict(engine=self.main.engine, buf=np.zeros(0), fs=self.main.engine.fs)
+            self.pop_btn.setText("■  Stop listening")
+            self.pop_lbl.setText("Listening… pop the balloon now")
+        else:
+            if self.listen:
+                self.listen["engine"].rec = None
+            if self.main.sim is not None:
+                self.main.sim.quiet = False
+            self.listen = None
+            self.pop_btn.setText("🎈  Listen for pops")
+            self.pop_btn.setChecked(False)
+
+    def sim_pop(self):
+        sim = self.main.sim
+        if sim is None:
+            return
+        if sim.room is None:
+            sim.room = SimRoom(sim.fs)
+        sim.extra = np.concatenate([np.zeros(int(0.2 * sim.fs)), sim.room.ir(0) * 0.6])
+
+    def poll_listen(self):
+        L = self.listen
+        e = L["engine"]
+        if e is not self.main.engine or e.rec is None:
+            self.toggle_listen(False)
+            return
+        if e.rec:
+            L["buf"] = np.concatenate([L["buf"]] + e.rec)
+            e.rec.clear()
+        fs = L["fs"]
+        y = L["buf"]
+        n = int(fs * 0.005)
+        if len(y) < fs:
+            return
+        m = len(y) // n
+        env = 10 * np.log10(np.maximum((y[:m * n] ** 2).reshape(m, n).mean(axis=1), 1e-30))
+        floor = np.percentile(env, 20)
+        hits = np.nonzero(env > floor + 30)[0]
+        if not len(hits):
+            L["buf"] = y[-fs:]                      # keep a second of history
+            return
+        i = int(hits[0]) * n
+        if len(y) - i < int(4.5 * fs):
+            return                                  # wait for the whole decay
+        seg = y[max(0, i - int(0.05 * fs)):i + int(4.5 * fs)]
+        rt = rt_from_ir(seg, fs)
+        pk = 20 * math.log10(max(np.abs(seg).max(), 1e-12)) + e.offset
+        self.pops.append(rt)
+        good = sum(1 for d in rt.values() if d.get("q") in ("good", "ok"))
+        self.pop_lbl.setText(f"Got pop {len(self.pops)}: peak {pk:.0f} dB, {good}/{len(rt)} bands clean. "
+                             "Pop another from a different spot, or stop.")
+        L["buf"] = y[i + int(4.5 * fs):]
+        self.rt_src.setCurrentIndex(1)
+        self.refresh_rt()
+
+    def poll(self):
+        if not self.isVisible() and self.cap is None and self.listen is None:
+            return
+        e = self.main.engine
+        if self.main.running() and e is not None:
+            la = e.level("A", "S")
+            txt = f"At the mic now: {la:5.1f} dBA"
+            if self.main.sim is not None:
+                txt += "   (simulator)"
+            elif self.cap is None and self.listen is None:
+                txt += ("   ✓ quiet room" if la < 45 else "   (HVAC on?)" if la < 55 else "   too noisy to measure")
+            self.live.setText(txt)
+        else:
+            self.live.setText("Meter off: it turns on when you measure")
+        if self.listen is not None:
+            self.poll_listen()
+        c = self.cap
+        if c is None:
+            return
+        el = time.time() - c["t0"]
+        self.prog.setValue(int(min(el / (c["total"] + 0.6), 1) * 100))
+        stage = ("Listening to the room's background noise… stay quiet" if el < self.LEAD else
+                 "Playing noise… stay still and quiet")
+        self.live.setText(self.live.text().split("   ")[0] + "   " + stage)
+        if c["engine"] is not self.main.engine:          # the meter restarted under us
+            self.cap = None
+            self.main.noise_player.stop()
+            self.meas_btn.setEnabled(True); self.ph_btn.setEnabled(True)
+            return
+        player = self.main.noise_player
+        if c["done_at"] is None and (player.finished or el > c["total"] + 3):
+            c["done_at"] = time.time()
+        if c["done_at"] is not None and time.time() - c["done_at"] > 0.6:
+            self.live.setText("Crunching the numbers…")
+            QtWidgets.QApplication.processEvents()
+            self._finish_capture()
+
+    # ---------- results
+    def refresh_all(self):
+        self.refresh_start()
+        self.refresh_rt()
+        self.refresh_eq()
+        self.refresh_bass()
+        self.refresh_sti()
+        self.refresh_echo()
+        self.refresh_map()
+        sim = self.main.sim is not None or self.main.dev.currentData() in ("sim", "simcal")
+        self.pop_sim.setVisible(bool(sim))
+
+    def seat_sti(self, s):
+        noise = {int(k): v for k, v in s["bg_oct"].items()}
+        nb = [noise.get(fc, -50.0) for fc in STI_BANDS]
+        return sti_from_mtf(s["mtf"], speech_bands(self.sti_level.value()), nb)
+
+    def refresh_start(self):
+        self.seat_list.clear()
+        for s in self.seats:
+            m = mid_rt(_rt_dict(s["rt"]))
+            sti = self.seat_sti(s)[0]
+            QtWidgets.QTreeWidgetItem(self.seat_list, [s["name"], s["time"][-5:], f"{s['laeq']:.0f} dBA",
+                                                       f"{m:.2f} s" if m else "—", f"{sti:.2f}",
+                                                       f"{s['bg_a']:.0f} dBA"])
+        for i in range(6):
+            self.seat_list.resizeColumnToContents(i)
+        n = len(self.seats)
+        tips = []
+        if not n:
+            tips.append(("ℹ", "No seats yet. Follow the steps on the left, then press <b>Measure this seat</b>."))
+        else:
+            tips.append(("✓" if n >= 3 else "ℹ", f"{n} seat{'s' if n != 1 else ''} measured."
+                         + ("" if n >= 3 else " Measure at least 3 for a fair average.")))
+            last = self.seats[-1]
+            sn = {k: last["sig_oct"][k] - last["bg_oct"].get(k, 0) for k in last["sig_oct"]}
+            low = [ROOM_BAND_LABELS[ROOM_BANDS.index(int(k))] for k, v in sn.items() if v < 35 and int(k) in ROOM_BANDS]
+            if low:
+                tips.append(("⚠", f"Last seat: the noise was only a little louder than the room in {', '.join(low)} Hz. "
+                                  "Turn the PA up a bit (or the HVAC off) for cleaner results there."))
+        self.start_tips.setText(self._tips_html(tips))
+
+    def refresh_rt(self, *_):
+        style = self.rt_style.currentText()
+        pops = self.rt_src.currentIndex() == 1
+        self.pop_row.setVisible(pops)
+        res = self.pops if pops else [_rt_dict(s["rt"]) for s in self.seats]
+        rt = combine_rt(res) if res else {}
+        if not any(d.get("rt") for d in rt.values()):
+            rt = rt if res else {}
+        self.rt_bars.set(rt, RT_STYLES.get(style))
+        m = mid_rt(rt) if rt else None
+        self.rt_big.setText(f"{m:.2f} s" if m else "—")
+        if rt:
+            cells = "".join(f"<td align=center style='padding:0 6px'><b>{l}</b></td>" for l in ROOM_BAND_LABELS)
+            f = lambda v: f"{v:.2f}" if v else "—"
+            row = lambda k: "".join(f"<td align=center>{f(rt.get(fc, {}).get(k))}</td>" for fc in ROOM_BANDS)
+            self.rt_table.setText(f"<table style='font-family:Menlo,Consolas,monospace; font-size:9pt'>"
+                                  f"<tr><td></td>{cells}</tr><tr><td>T20&nbsp;</td>{row('t20')}</tr>"
+                                  f"<tr><td>T30&nbsp;</td>{row('t30')}</tr><tr><td>EDT&nbsp;</td>{row('edt')}</tr></table>"
+                                  f"<span style='color:{T['dim']}'>Averaged over {len(res)} "
+                                  f"{'pop' if pops else 'seat'}{'s' if len(res) != 1 else ''}. EDT (early decay) is "
+                                  "what your ears notice most.</span>")
+            self.rt_tips.setText(self._tips_html(rt_verdict(rt, style)))
+        else:
+            self.rt_table.setText("")
+            self.rt_tips.setText(self._tips_html([("ℹ", "Pop a balloon or measure a seat to see the reverb time." if pops
+                                                   else "Measure a seat (steps on the left) to see the reverb time.")]))
+
+    def avg_response(self, key="resp"):
+        if not self.seats:
+            return None
+        arr = np.array([norm_response(np.array(s[key]), GRID_EQ if key == "resp" else GRID_LF,
+                                      *((500, 2000) if key == "resp" else (100, 250))) for s in self.seats])
+        return 10 * np.log10(np.mean(10 ** (arr / 10), axis=0))
+
+    def refresh_eq(self, *_):
+        self.rc.update(target=self.eq_target.currentText(), max_filters=self.eq_max.value(),
+                       max_boost=self.eq_boost.value())
+        avg = self.avg_response()
+        self.eq_table.clear()
+        self.eq_filters = []
+        if avg is None:
+            self.eq_plot.set([])
+            self.eq_tips.setText(self._tips_html([("ℹ", "Measure 3-6 seats (Start here), then the EQ suggestions appear here.")]))
+            return
+        tgt = EQ_TARGETS[self.eq_target.currentText()](GRID_EQ)
+        tgt = tgt - np.mean(tgt[(GRID_EQ >= 500) & (GRID_EQ <= 2000)])
+        filters, after, dips = fit_peq(GRID_EQ, avg, tgt, max_filters=self.eq_max.value(),
+                                       max_boost=self.eq_boost.value())
+        self.eq_filters = filters
+        self.eq_plot.set([(GRID_EQ, tgt, T["dim"], "Target", 2, True),
+                          (GRID_EQ, avg, T["yellow"], f"Room now ({len(self.seats)} seat avg)", 2),
+                          (GRID_EQ, after + tgt, T["green"], "With suggested EQ", 2)],
+                         ylim=(-15, 15), note="0 dB = average of 500 Hz - 2 kHz")
+        for i, fl in enumerate(filters, 1):
+            why = ("a peak: the room or speakers are too loud here" if fl["why"] == "peak" else
+                   "a broad dip: gentle boost only")
+            QtWidgets.QTreeWidgetItem(self.eq_table, [str(i), "Bell (PEQ)", f"{fmt_hz(fl['f'])} Hz",
+                                                      f"{fl['gain']:+.1f} dB", f"{fl['q']:.1f}", why])
+        for i in range(6):
+            self.eq_table.resizeColumnToContents(i)
+        tips = []
+        if not filters:
+            tips.append(("✓", "Already within about 1.5 dB of the target. Nice room! Leave the EQ alone."))
+        else:
+            tips.append(("ℹ", f"{len(filters)} filter{'s' if len(filters) != 1 else ''} suggested. Put them on the "
+                              "system processor or the main L/R bus EQ, cuts first, then measure again."))
+        if dips:
+            tips.append(("⚠", "Left alone (don't boost): " + ", ".join(f"{fmt_hz(f)} Hz ({d:.0f} dB)" for f, d in dips[:4])
+                              + ". Deep dips are usually cancellations: see the Phase and Bass tabs."))
+        if len(self.seats) < 3:
+            tips.append(("ℹ", "Based on fewer than 3 seats: measure more for EQ you can trust."))
+        self.eq_tips.setText(self._tips_html(tips))
+
+    def copy_eq(self):
+        lines = [f"PEQ {i}: {fmt_hz(f['f'])} Hz  {f['gain']:+.1f} dB  Q {f['q']:.1f}"
+                 for i, f in enumerate(getattr(self, "eq_filters", []), 1)]
+        QtWidgets.QApplication.clipboard().setText("\n".join(lines) or "No filters suggested")
+        self.main.status.showMessage("EQ filters copied", 4000)
+
+    def refresh_bass(self, *_):
+        unit = self.dim_unit.currentText()
+        dims = [sb.value() for sb in self.dim]
+        self.rc.update(dims=dims, units=unit)
+        dm = [d / FT_PER_M if unit == "ft" else d for d in dims]
+        modes = room_modes(*dm, fmax=300)
+        axial = [m for m in modes if m[2] == "axial"]
+        vol = dm[0] * dm[1] * dm[2]
+        rtm = mid_rt(combine_rt([_rt_dict(s["rt"]) for s in self.seats])) if self.seats else None
+        fsch = schroeder_freq(rtm or 1.2, vol)
+        axis = {0: "length", 1: "width", 2: "height"}
+        names = []
+        for f, n, _ in axial[:10]:
+            k = [i for i in range(3) if n[i]][0]
+            names.append(f"{f:.0f} Hz ({axis[k]}{'' if n[k] == 1 else ' ×' + str(n[k])})")
+        self.mode_lbl.setText("Expected axial modes (the strongest): " + ", ".join(names) +
+                              (f". Below about {fsch:.0f} Hz this room behaves as separate modes." if fsch else ""))
+        markers = [(f, f"{f:.0f}", T["dim"]) for f, _, _ in axial if f >= 20][:8]
+        if not self.seats:
+            self.bass_plot.set([], markers=markers)
+            self.bass_tips.setText(self._tips_html([("ℹ", "Measure a few seats to see the bass response.")]))
+            return
+        cols = TARGET_EXTRA_COLORS
+        series = []
+        for i, s in enumerate(self.seats[-5:]):
+            series.append((GRID_LF, norm_response(np.array(s["lf"]), GRID_LF, 100, 250), cols[i % len(cols)],
+                           s["name"][:14], 1))
+        avg = self.avg_response("lf")
+        series.append((GRID_LF, avg, T["fg"], "Average", 3))
+        peaks, dips, _ = find_lf_peaks(GRID_LF, avg, 25, 250)
+        self.bass_plot.set(series, markers=markers, ylim=(-20, 15), note="0 dB = average of 100-250 Hz")
+        tips = []
+        for pk in sorted(peaks, key=lambda d: -d["height"])[:4]:
+            near = min(axial, key=lambda m: abs(m[0] - pk["f"]), default=None)
+            why = (f", matches the room's {axis[[i for i in range(3) if near[1][i]][0]]} mode"
+                   if near and abs(near[0] - pk["f"]) / pk["f"] < 0.08 else "")
+            tips.append(("⚠", f"Boom at <b>{pk['f']:.0f} Hz</b> (+{pk['height']:.0f} dB{why}). Try a bell cut: "
+                              f"{pk['f']:.0f} Hz, {-min(pk['height'], 10):.0f} dB, Q {pk['q']:.1f}."))
+        for dp in sorted(dips, key=lambda d: d["depth"])[:3]:
+            tips.append(("ℹ", f"Hole at <b>{dp['f']:.0f} Hz</b> ({dp['depth']:.0f} dB). Don't boost it: move the sub "
+                              "a few feet, or check the sub's delay and polarity on the Phase tab."))
+        if not tips:
+            tips.append(("✓", "Bass is fairly even here. No big booms or holes."))
+        lfb = [np.mean([s["sig_oct"].get("63", 0) - s["sig_oct"].get("1000", 0) for s in self.seats])]
+        if lfb[0] > 15:
+            tips.append(("ℹ", f"Bass at 63 Hz is {lfb[0]:.0f} dB above 1 kHz: a heavy low end. Fine for a band, "
+                              "but watch the sub level."))
+        self.bass_tips.setText(self._tips_html(tips))
+
+    def refresh_sti(self, *_):
+        self.rc["speech_level"] = self.sti_level.value()
+        self.sti_table.clear()
+        if not self.seats:
+            self.sti_big.setText("—")
+            self.sti_scale.set([])
+            self.sti_tips.setText(self._tips_html([("ℹ", "Measure seats (Start here) to score speech clarity.")]))
+            return
+        vals, marks = [], []
+        worst = None
+        for s in self.seats:
+            sti, mti = self.seat_sti(s)
+            vals.append(sti)
+            wb = STI_BANDS[int(np.argmin(mti))]
+            sn = self.sti_level.value() - s["bg_a"]
+            QtWidgets.QTreeWidgetItem(self.sti_table, [s["name"], f"{sti:.2f}", sti_rating(sti), f"{fmt_hz(wb)} Hz",
+                                                       f"{sn:+.0f} dB"])
+            marks.append((sti, s["name"][:12]))
+            if worst is None or sti < worst[0]:
+                worst = (sti, s, mti)
+        for i in range(5):
+            self.sti_table.resizeColumnToContents(i)
+        avg = float(np.mean(vals))
+        self.sti_big.setText(f"{avg:.2f}")
+        self.sti_sub.setText(f"average STI · {sti_rating(avg)}")
+        self.sti_scale.set(marks[-6:])
+        rtm = mid_rt(_rt_dict(worst[1]["rt"]))
+        tips = sti_tips(worst[0], rtm, worst[2], self.sti_level.value() - worst[1]["bg_a"] < 15)
+        if len(self.seats) > 1:
+            tips.insert(0, ("ℹ", f"Worst seat: <b>{worst[1]['name']}</b> ({worst[0]:.2f})."))
+        self.sti_tips.setText(self._tips_html(tips))
+
+    def refresh_echo(self):
+        if not self.seats:
+            self.echo_tips.setText(self._tips_html([("ℹ", "Measure a seat to check it for echoes.")]))
+            return
+        s = self.seats[-1]
+        ech = s.get("echoes") or []
+        if not ech:
+            self.echo_tips.setText(self._tips_html([("✓", f"{s['name']}: no strong early echoes. Clean arrival.")]))
+            return
+        lines = []
+        for d in ech:
+            lines.append(("⚠" if d["db"] > -6 else "ℹ",
+                          f"{s['name']}: a copy of the sound arrives <b>{d['ms']:.1f} ms</b> after the first "
+                          f"({d['db']:.0f} dB), about {d['feet']:.0f} ft ({d['feet'] / FT_PER_M:.1f} m) of extra path. "
+                          f"That makes comb-filter dips every {d['notch_hz']:.0f} Hz. Look for a hard surface that far "
+                          "away (stage lip, front wall, a monitor), or a fill speaker that needs more delay."))
+        self.echo_tips.setText(self._tips_html(lines))
+
+    def analyze_phase(self, hs, fs):
+        hA, hB, hS = hs
+        an, bn = self.ph_an.text() or "A", self.ph_bn.text() or "B"
+        grid = log_grid(20, 2000, 48)
+        a, b, s = [smooth_response(h, fs, 12, grid) for h in hs]
+        ref = max(np.max(a), np.max(b))
+        al = align_sources(hA, hB, fs)
+        series = [(grid, a - ref, TARGET_EXTRA_COLORS[0], an, 2), (grid, b - ref, TARGET_EXTRA_COLORS[2], bn, 2),
+                  (grid, s - ref, T["fg"], "Both together", 3)]
+        tips = []
+        bands = []
+        if al:
+            d, fl = al["delay_ms"], al["flip"]
+            n = len(hA)
+            shA = np.roll(hA, int(round(max(d, 0) / 1000 * fs)))
+            shB = np.roll(hB, int(round(max(-d, 0) / 1000 * fs))) * (-1 if fl else 1)
+            fixed = smooth_response(shA + shB, fs, 12, grid)
+            gain = al["gain_best"] - al["gain_now"]
+            if gain >= 1.0:
+                series.append((grid, fixed - ref, T["green"], "After the fix", 2, True))
+                moves = []
+                if abs(d) >= 0.1:
+                    moves.append(f"<b>delay {an if d > 0 else bn} by {abs(d):.1f} ms</b>")
+                if fl:
+                    moves.append(f"<b>flip the polarity of {bn}</b>")
+                tips.append(("⚠", f"{an} and {bn} are fighting between {al['band'][0]:.0f} and {al['band'][1]:.0f} Hz. "
+                                  f"Fix: {' and '.join(moves)}. Together they'd be about {gain:.0f} dB stronger there."))
+                tips.append(("ℹ", "Make the change in your processor or the board's output delay / polarity (Ø) "
+                                  "button, then measure again. Check another seat or two before you lock it in."))
+            else:
+                tips.append(("✓", f"{an} and {bn} add up well where they overlap "
+                                  f"({al['band'][0]:.0f}-{al['band'][1]:.0f} Hz). No delay or polarity change needed."))
+            bands.append((al["band"][0], al["band"][1], T["accent"]))
+        else:
+            tips.append(("ℹ", f"{an} and {bn} barely overlap in level, so they can't cancel much. If you expected "
+                              "them to overlap, check both are actually playing (each output on its own channel)."))
+        cb = cancel_bands(grid, a, b, s)
+        for lo, hi, loss in cb[:3]:
+            tips.append(("⚠", f"Cancelling at {lo:.0f}-{hi:.0f} Hz: together is {loss:.0f} dB quieter than "
+                              "the louder one alone."))
+        self.ph_plot.set(series, bands=bands, ylim=(-30, 6), note="shaded = where the two overlap")
+        self.ph_tips.setText(self._tips_html(tips))
+        self.phase = dict(a=an, b=bn, tips=tips)
+        self.main.add_event(f"Room: measured {an} vs {bn} alignment")
+        self.refresh_echo()
+
+    def refresh_map(self, *_):
+        self.rc.update(rows=self.map_rows.value(), cols=self.map_cols.value())
+        self.map.rows, self.map.cols = self.map_rows.value(), self.map_cols.value()
+        metric = self.map_metric.currentIndex()
+        vals = {}
+        room = self.cur_layout_name()
+
+        def where(s):                     # (room, key); seats from the first 2.4 builds stored [row, col]
+            pos = s.get("pos")
+            if isinstance(pos, list) and len(pos) == 2:
+                return GRID_LAYOUT, f"g:{pos[0]},{pos[1]}"
+            return s.get("room"), pos
+        placed = [s for s in self.seats if s.get("pos") and where(s)[0] == room]
+        here = placed or self.seats
+        ref = next((s for s in here if "mix" in s["name"].lower()), here[0] if here else None)
+        for s in placed:
+            key = where(s)[1]
+            if metric == 0 and ref is not None:
+                d = s["laeq"] - ref["laeq"]
+                col = T["green"] if abs(d) <= 3 else T["yellow"] if abs(d) <= 6 else T["red"]
+                vals[key] = (f"{d:+.0f}", col, s["name"])
+            elif metric == 1:
+                v = self.seat_sti(s)[0]
+                col = "#2fb67c" if v >= .75 else T["green"] if v >= .6 else T["yellow"] if v >= .45 else "#e8833a" if v >= .3 else T["red"]
+                vals[key] = (f"{v:.2f}", col, s["name"])
+            elif metric == 2:
+                v = mid_rt(_rt_dict(s["rt"]))
+                lo, hi = RT_STYLES.get(self.rt_style.currentText(), (0.8, 1.4))
+                col = T["green"] if v and lo <= v <= hi else T["yellow"] if v else T["dim"]
+                vals[key] = (f"{v:.1f}" if v else "—", col, s["name"])
+            else:
+                d = s["sig_oct"].get("125", 0) - s["sig_oct"].get("1000", 0)
+                avg = np.mean([x["sig_oct"].get("125", 0) - x["sig_oct"].get("1000", 0) for x in placed])
+                dd = d - avg
+                col = T["green"] if abs(dd) <= 3 else T["yellow"] if abs(dd) <= 6 else T["red"]
+                vals[key] = (f"{dd:+.0f}", col, s["name"])
+        self.map.values = vals
+        self.map.update()
+        tips = []
+        if self.map.edit_tool:
+            tips.append(("✎", "Editing: pick what to add above, then click or drag on the map. <b>Move</b> drags "
+                              "things around; right-click anything to delete it. Set the room's width and depth "
+                              "(paces × 2.5 ≈ feet) so it isn't squashed. Press <b>Done editing</b> when finished."))
+        elif not placed:
+            tips.append(("ℹ", "Click a pew end or seat, then press Measure this seat. Seats measured without a spot "
+                              "still count everywhere else, just not on the map."))
+        elif metric == 0:
+            tips.append(("ℹ", f"Numbers are dB louder (+) or quieter (−) than <b>{ref['name']}</b>. Green = within "
+                              "±3 dB (great coverage), yellow ±6, red more than that."))
+        elif metric == 3:
+            tips.append(("ℹ", "Numbers are how much more (+) or less (−) bass a seat gets than the room average. "
+                              "Red seats along walls or in corners are room modes at work."))
+        self.map_tips.setText(self._tips_html(tips))
+
+    # ---------- seat list actions
+    def delete_seat(self):
+        i = self.seat_list.indexOfTopLevelItem(self.seat_list.currentItem()) if self.seat_list.currentItem() else -1
+        if i >= 0:
+            self.irs.pop(self.seats[i]["id"], None)
+            del self.seats[i]
+            self.rc["seats"] = self.seats
+            self.refresh_all()
+
+    def clear_seats(self):
+        if self.seats and ask_yes(self, APP_NAME, "Delete all measured seats?", default_yes=False):
+            self.seats.clear(); self.irs.clear()
+            self.rc["seats"] = self.seats
+            self.refresh_all()
+
+    def export_csv(self, path=None):
+        if not self.seats:
+            return
+        if path is None:
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export room measurements",
+                                                            os.path.join(self.main.out_dir(), "room-acoustics.csv"),
+                                                            "CSV (*.csv)")
+            if not path:
+                return
+        with open(path, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["seat", "time", "LAeq", "LCeq", "background dBA", "STI"] +
+                       [f"RT60 {l} Hz" for l in ROOM_BAND_LABELS] + [f"T20 {l} Hz" for l in ROOM_BAND_LABELS] +
+                       [f"T30 {l} Hz" for l in ROOM_BAND_LABELS])
+            for s in self.seats:
+                rt = _rt_dict(s["rt"])
+                g = lambda fc, k: f"{rt[fc][k]:.2f}" if fc in rt and rt[fc].get(k) else ""
+                w.writerow([s["name"], s["time"], f"{s['laeq']:.1f}", f"{s['lceq']:.1f}", f"{s['bg_a']:.1f}",
+                            f"{self.seat_sti(s)[0]:.2f}"] + [g(fc, "rt") for fc in ROOM_BANDS] +
+                           [g(fc, "t20") for fc in ROOM_BANDS] + [g(fc, "t30") for fc in ROOM_BANDS])
+        self.main.status.showMessage(f"Saved {path}", 5000)
 
 
 class PcoPanel(QtWidgets.QWidget):
@@ -6812,7 +9185,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for t in self.meter.tiles():
             t.refresh_theme()
         self.meter.apply_style()
-        for w in (self.dose_panel, self.mini, self.pco_panel, self.docks["dose"], self.docks["pco"]):
+        for w in (self.dose_panel, self.mini, self.pco_panel, self.docks["dose"], self.docks["pco"], self.docks["room"]):
             if w is not None:
                 w.refresh_theme()
         self.apply_cfg_to_ui()
@@ -6948,6 +9321,9 @@ class MainWindow(QtWidgets.QMainWindow):
         # Dosimeter and Planning Center: pop-up cards that float over the dashboard, inside the window
         self.docks["dose"] = PopupPanel("Dosimeter · OSHA / NIOSH", self.dose_panel, self, "dose", (420, 520))
         self.docks["pco"] = PopupPanel("Service · Planning Center Live", self.pco_panel, self, "pco", (620, 480))
+        self.room_panel = RoomPanel(self)
+        self.docks["room"] = PopupPanel("Room acoustics · reverb · EQ · bass · speech · phase", self.room_panel,
+                                        self, "room", (1000, 700))
         if not self.cfg.get("dock_state"):
             QtCore.QTimer.singleShot(0, self.default_dock_sizes)
 
@@ -6962,11 +9338,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pop_bar = ReorderBar("popups")     # pop-up cards: right side of the bottom bar
         for name, short in (("rta", "RTA 1/3 oct"), ("div_rta", None), ("spectro", "Spectrogram"),
                             ("session", "Session"), ("div_view", None), ("dose", "Dosimeter"),
-                            ("pco", "Planning Center")):
+                            ("pco", "Planning Center"), ("room", "Room")):
             if short is None:
                 self.tool_bar.divider(name)
                 continue
-            bar = self.pop_bar if name in ("dose", "pco") else self.tool_bar
+            bar = self.pop_bar if name in ("dose", "pco", "room") else self.tool_bar
             d = self.docks[name]
             btn = QtWidgets.QPushButton(short); btn.setCheckable(True); btn.setObjectName("panelbtn")
             btn.setToolTip(f"Show or hide the {d.windowTitle()} panel")
@@ -7019,7 +9395,7 @@ class MainWindow(QtWidgets.QMainWindow):
         fm.addSeparator()
         fm.addAction("Settings…", self.settings, QtGui.QKeySequence("Ctrl+,"))
         vm = mb.addMenu("&View")
-        for i, k in enumerate(("rta", "spectro", "session", "dose", "pco"), 1):    # ⌘1-⌘5 show / hide panels
+        for i, k in enumerate(("rta", "spectro", "session", "dose", "pco", "room"), 1):    # ⌘1-⌘6 show / hide panels
             self.docks[k].toggleViewAction().setShortcut(QtGui.QKeySequence(f"Ctrl+{i}"))
         for d in self.docks.values():
             vm.addAction(d.toggleViewAction())
@@ -7050,6 +9426,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tm.addSeparator()
         tm.addAction("Calibration wizard…", self.calibrate)
         tm.addAction("Calibrate with pink noise from my speakers…", self.calibrate_pink)
+        tm.addAction("Room acoustics (reverb, EQ, speech, phase)…", lambda: self.show_room())
         tm.addAction("Drop marker", lambda: self.add_marker(), QtGui.QKeySequence("M"))
         tm.addAction("Marker with note…", self.add_marker_note, QtGui.QKeySequence("Shift+M"))
         tm.addAction("Next level target", self.cycle_target, QtGui.QKeySequence("T"))
@@ -7061,6 +9438,7 @@ class MainWindow(QtWidgets.QMainWindow):
         hm.addAction("Guide…", lambda: self.guide())
         hm.addAction("Keyboard shortcuts…", self.show_shortcuts, QtGui.QKeySequence("Ctrl+/"))
         hm.addAction("Room EQ helper…", lambda: self.guide("Room EQ"))
+        hm.addAction("Room acoustics how-to…", lambda: self.guide("Room acoustics"))
         hm.addAction("Calibrate with pink noise from my speakers…", self.calibrate_pink)
         hm.addSeparator()
         about = hm.addAction(f"About {APP_NAME}", self.about)
@@ -7354,7 +9732,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if d.isFloating():
                 d.setFloating(False)
         pops = self.cfg.get("popups") or {}
-        for key in ("dose", "pco"):              # pop-up cards come back the way you left them
+        for key in ("dose", "pco", "room"):      # pop-up cards come back the way you left them
             if (pops.get(key) or {}).get("visible"):
                 QtCore.QTimer.singleShot(0, self.docks[key].show)
         self.fit_to_screen()
@@ -7586,6 +9964,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def calibrate(self):
         exec_in_window(CalWizard(self))
+
+    def show_room(self, tab=None):
+        d = self.docks["room"]
+        d.show(); d.raise_()
+        if tab is not None:
+            self.room_panel.tabs.setCurrentIndex(tab)
 
     def calibrate_pink(self):
         w = CalWizard(self)
