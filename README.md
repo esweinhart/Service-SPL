@@ -13,6 +13,9 @@ needed) and on Windows.
 - **1/3-octave RTA** and a scrolling **spectrogram**
 - **Pink noise from your speakers** for calibration and room EQ (Left + Right, one side, or any output)
 - **Room EQ helper**: measures several seats, compares with a target curve and tells you what to cut
+- **Room acoustics box** (new in 2.4): reverb time (RT60, T20/T30 per octave), room EQ with parametric filter
+  suggestions, bass / room modes, speech clarity (STI), phase & speaker/sub alignment with delay and polarity
+  advice, an echo / comb-filter check and a seat map, each with step-by-step how-to for volunteers
 - **OSHA / NIOSH noise dosimeter** with action-level and limit warnings
 - **Session logging**: CSV every 1 s / 10 s / 1 min, markers, alarms, a **PDF report**, session CSV export
 - **Scheduled logging** (e.g. every Sunday 8:30 AM – 12:30 PM, with a *Logging Complete* animation at the end) and **auto-save to OneDrive** in dated folders
@@ -35,7 +38,7 @@ needed) and on Windows.
 - **Mini**, **Web view** and **NDI** sit on the left of the bottom bar
 - Drag the thin lines between the meter and the panels (they light up on hover) to resize them
 - **Help → Keyboard shortcuts…** (⌘/): ⌘R start/stop, ⌘L log, ⌘⇧R reset, M / ⇧M marker, ⌘E CSV, ⌘P PDF,
-  ⌘1-⌘5 panels, ⌘⇧M Mini, ⌘, Settings
+  ⌘1-⌘6 panels, ⌘⇧M Mini, ⌘, Settings
 - Little **!** marks next to readings and settings: hover over one for a plain-English explanation of LAeq, LAFmax, LCpeak, L10/L90, A/C/Z weighting, Fast/Slow, dose, TWA, dBFS and more
 - A built-in **Guide** (**Help → Guide…**) walks you through all of this inside the app
 
@@ -366,6 +369,39 @@ NDI needs the free **NDI Tools** (or NDI runtime) installed on the computer: htt
    *Cut 125 Hz by 5.2 dB (bell, Q ≈ 4.3)*. Boosts are capped at 3 dB, and anything more than 6 dB low is flagged as a
    room null to fix by moving the speaker or sub rather than by boosting.
 5. Make the change, **Clear**, measure again.
+
+---
+
+## 8b. Room acoustics (Room button, or Tools → Room acoustics…)
+
+A separate pop-up box that measures the room and the PA through your own speakers, then explains the results in plain
+words. Every tab has its own beginner steps on the left; **Help → Room acoustics how-to…** has the overview.
+
+**Measuring a seat (used by every tab)**
+1. Calibrate the mic first (TM1: load its cal file, then set the level with a calibrator or reference meter).
+2. Empty, quiet room. Mic on a stand at seated ear height (about 4 ft / 1.2 m), pointing at the ceiling.
+3. Pick the output feeding the PA (Left + Right, one side or any output) and press **▶ Play steady noise**. Bring the
+   PA up until the meter reads about **85-90 dBA** at the mic. Wear ear protection.
+4. Type a seat name, or click its square on the **Seat map** tab, and press **● Measure this seat**. It listens to the
+   room for 3 s (background noise), then plays full-band pink noise for about 17 s. Stay still and quiet.
+5. Repeat for 3-6 seats spread around the room. Seats are remembered between launches; **Export CSV…** saves them.
+
+Behind the scenes the noise is periodic, so ServiceSPL can turn the recording into the room's **impulse response**
+at that seat (averaging two noise periods). Everything below comes from those impulse responses.
+
+| Tab | What you get |
+|---|---|
+| **Start here** | The routine above, the list of measured seats (level, reverb, STI, noise floor), and a warning when the noise wasn't loud enough above the room in some octaves. |
+| **Reverb (RT60)** | Reverb time per octave, 63 Hz-8 kHz (Schroeder backward integration with noise compensation, ISO 3382 style). T30 when there's 45 dB+ of clean decay, T20 at 35 dB+, flagged yellow when rougher. Bars against the usual range for your **room style** (contemporary worship 0.8-1.4 s, blended 1.1-1.7 s, traditional/choir 1.5-2.5 s, speech 0.5-1.0 s, theater 0.4-0.9 s), the T20/T30/EDT table, and a plain-English verdict (too live / too dry / boomy bass…). **No PA?** Pick *Balloon pops*, press **Listen for pops** and pop a big balloon on stage; it detects each pop and averages them. |
+| **Room EQ** | The seats' energy-averaged response (1/6 octave) against a target (flat, worship house curve, X-curve, hi-fi). A greedy fit lists up to N **parametric (bell) filters**: frequency, gain, Q, cuts first, boosts capped (3 dB by default). Deep or narrow dips are listed but never boosted: they're cancellations. **Copy filters as text** for your processor. |
+| **Bass & modes** | Enter length × width × height (ft or m): the expected axial room modes and the Schroeder frequency. The 1/24-octave bass response of the last seats and their average, with each boom named (matched to a room mode when it fits) and a suggested cut (frequency, gain, Q). Holes come with placement advice instead of EQ. |
+| **Speech (STI)** | Speech Transmission Index per seat from its impulse response and background noise (IEC 60268-16 ed. 4 indirect method: male speech spectrum at the speech level you set, auditory masking and reception threshold). Rated Bad / Poor / Fair / Good / Excellent, with the weakest band and tips. Good for tuning; use a dedicated STIPA meter for a formal certificate. |
+| **Phase & alignment** | Pick output **A** (e.g. mains) and **B** (e.g. sub, other side, a fill). **Measure A / B / both** plays A alone, B alone, then both from one recording, so their arrival times compare exactly. It finds the delay (±30 ms) and polarity that make them add up best where they overlap, says e.g. *delay Mains by 4.2 ms and flip the polarity of Sub*, shows the predicted result, and lists bands where they cancel. It also says plainly what one mic can't tell you (other seats differ). An **echo / comb check** finds strong late copies of the sound in the last seat (ms, extra path in ft, notch spacing). |
+| **Seat map** | Pick a **room**: the example church, a simple grid, or your own. **＋ New room…** then **🖼 Photo / floor plan…** puts a picture of your room underneath (kept as a small JPEG in ServiceSPL's settings folder, never inside the app, fully offline), and **✎ Edit layout** lets you drag on the stage, pew / chair blocks (split into left / center / right spots), the mix position, and drop speakers, subs and fills. Volunteers then click the pew end they're standing at before measuring. Colour seats by level vs. the mix position (coverage), STI, reverb time or bass vs. the room average. |
+
+The simulator input (Settings → Input → *Simulated pink noise*) includes a pretend church (1.3 s reverb, two bass
+modes, a stage-lip reflection, and a late, polarity-flipped sub on output 3 and up), so you can try every tab
+without a PA. On the RT60 tab it also offers **Simulate a pop**.
 
 ---
 
