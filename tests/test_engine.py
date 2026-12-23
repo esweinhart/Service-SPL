@@ -227,6 +227,26 @@ def test_v21_helpers():
     ok("old theater settings dropped", "theater" not in sm.merge_cfg({"theater": {"layout": "5.1"}}))
 
 
+def test_fast_filter():
+    """The direct filter loop must give exactly what scipy's public sosfilt gives."""
+    from scipy import signal
+    x = np.random.default_rng(1).normal(size=3000)
+    b = sm.OctaveBank(FS, 12)
+    ok("fast filter loop available", sm._sos_kernel is not None)
+    kernel, worst = sm._sos_kernel, 0.0
+    try:
+        for k in (kernel, None):                                         # with and without it
+            sm._sos_kernel = k
+            for sos in (b.sos[0], b.sos[60], b.sos[-1]):
+                zi, z = np.zeros((1, sos.shape[0], 2)), np.zeros((sos.shape[0], 2))
+                for seg in (x[:1024], x[1024:1500], x[1500:]):
+                    want, z = signal.sosfilt(sos, seg, zi=z)
+                    worst = max(worst, float(np.abs(sm.sos_run(sos, seg, zi) - want).max()))
+    finally:
+        sm._sos_kernel = kernel
+    ok("fast filter matches scipy", worst < 1e-12, f"{worst:.1e}")
+
+
 class FakePco:
     """Two Christmas Eve plans in one folder, same date and title, plus one with its own title."""
     def __init__(self, day):
@@ -304,18 +324,26 @@ def test_schedule_plans():
     # web view RTA
     web = w.web = sm.WebView(0)
     port = web.httpd.server_address[1]
-    import urllib.request
     ok("web RTA idle until asked", not web.rta_wanted())
-    body = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/rta"))
-    ok("web RTA wanted once a browser asks", body == {} and web.rta_wanted())
+    import http.client
+    con = http.client.HTTPConnection("127.0.0.1", port, timeout=5)      # one connection, several requests
+    con.request("GET", "/data"); body = json.load(con.getresponse())
+    ok("web level alone doesn't start the RTA", "rta" not in body and not web.rta_wanted())
+    con.request("GET", "/data?rta"); body = json.load(con.getresponse())
+    ok("web RTA wanted once a browser asks", body["rta"] == {} and body["state"] == "off" and web.rta_wanted())
     w._imported = True
     web.stop(); w.web = None
+    try:
+        con.request("GET", "/data"); con.getresponse(); still = True
+    except (http.client.HTTPException, OSError):
+        still = False
+    ok("web view off: open connections stop too", not still)
     w.close()
 
 
 if __name__ == "__main__":
     for t in (test_true_peak, test_rta, test_rta_resolutions_and_scale, test_cal_file, test_dose, test_pink, test_ln, test_eq_and_osc,
-              test_cal_formats, test_settings_backup, test_v21_helpers, test_schedule_plans):
+              test_cal_formats, test_settings_backup, test_v21_helpers, test_schedule_plans, test_fast_filter):
         print(t.__name__)
         t()
     print("All engine checks passed.")
