@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.5.1"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -243,6 +243,24 @@ def band_label(fc):
 RTA_RES = {"1/1": 1, "1/3": 3, "1/6": 6, "1/12": 12}
 
 
+try:
+    # scipy's own filter loop. signal.sosfilt() wraps it in ~60 us of argument checks per call, which is most of
+    # the RTA's cost: up to 120 bands x 47 blocks a second.
+    from scipy.signal._sosfilt import _sosfilt as _sos_kernel
+except ImportError:
+    _sos_kernel = None
+
+
+def sos_run(sos, x, zi):
+    """signal.sosfilt for one float64 block; zi has shape (1, sections, 2) and is updated in place."""
+    if _sos_kernel is not None:
+        y = np.array(x, dtype=np.float64, ndmin=2, order="C")        # a copy: the kernel works in place
+        _sos_kernel(sos, y, zi)
+        return y[0]
+    y, zi[0] = signal.sosfilt(sos, x, zi=zi[0])
+    return y
+
+
 class OctaveBank:
     """IEC 61260 style 1/b-octave bank (base-10, 6th-order Butterworth bands), 20 Hz - 20 kHz.
     b = 1, 3, 6 or 12. Odd b: bands centred on 1 kHz; even b: 1 kHz sits on a band edge (IEC 61260)."""
@@ -266,7 +284,8 @@ class OctaveBank:
             else:
                 self.labels.append(band_label(fc))
             self.sos.append(signal.butter(3, [lo, hi], btype="bandpass", fs=fs, output="sos"))
-        self.zi = [np.zeros((s.shape[0], 2)) for s in self.sos]
+        self.sos = [np.ascontiguousarray(s, dtype=np.float64) for s in self.sos]
+        self.zi = [np.zeros((1, s.shape[0], 2)) for s in self.sos]
         nb = len(self.fc)
         self.fast = np.full(nb, 1e-20)
         self.slow = np.full(nb, 1e-20)
@@ -281,7 +300,7 @@ class OctaveBank:
         dt = n / self.fs
         af, a_s = 1 - math.exp(-dt / 0.125), 1 - math.exp(-dt / 1.0)
         for i, sos in enumerate(self.sos):
-            y, self.zi[i] = signal.sosfilt(sos, x, zi=self.zi[i])
+            y = sos_run(sos, x, self.zi[i])
             e = float(np.dot(y, y))
             self.leq_sum[i] += e
             e /= n
@@ -8373,16 +8392,23 @@ let last="";
 function thumb(st){if(st===last)return;last=st;
  const svg=st==="bad"?FADER:SVG.replaceAll("{bg}",BG[st]).replaceAll("{xf}",NUDGE);
  document.getElementById("thumb").innerHTML=svg.replace("<svg ","<svg height='100%' ");}
-async function poll(){
- try{const r=await fetch("/data",{cache:"no-store"});const d=await r.json();
-  const v=document.getElementById("val");
-  v.textContent=d.value==null?"--.-":d.value.toFixed(1);v.style.color=d.color;
-  document.getElementById("sub").textContent=d.sub;thumb(d.state);
-  document.getElementById("rec").style.display=d.rec?"block":"none";}
- catch(e){document.getElementById("sub").textContent="no connection to ServiceSPL";
-  document.getElementById("val").style.color="#8a9099";thumb("off");}
- setTimeout(poll,200);}
-poll();
+/* touch the page only when something changed */
+function set(id,k,v){const e=document.getElementById(id),o=k==="text"?e:e.style,p=k==="text"?"textContent":k;
+ if(e["_"+k]!==v){e["_"+k]=v;o[p]=v;}}
+/* The level, plus the RTA while it is open, 20 times a second like the app's own window (10 without the RTA).
+   The next request waits for the drawing, so a slow computer gets fewer frames, not a backlog.
+   Rests while the tab is hidden. */
+let busy=false,pt=0;
+async function poll(){if(busy)return;busy=true;clearTimeout(pt);const t0=performance.now(),want=rOpen;
+ try{const r=await fetch(want?"/data?rta":"/data",{cache:"no-store"});const d=await r.json();
+  set("val","text",d.value==null?"--.-":d.value.toFixed(1));set("val","color",d.color);
+  set("sub","text",d.sub);thumb(d.state);set("rec","display",d.rec?"block":"none");
+  if(want)R0=d.rta;}
+ catch(e){set("sub","text","no connection to ServiceSPL");set("val","color","#8a9099");thumb("off");
+  R0={wait:"no connection to ServiceSPL"};}
+ if(rOpen&&R0&&!document.hidden){await new Promise(requestAnimationFrame);if(rOpen)drawR(R0);}
+ busy=false;if(!document.hidden)pt=setTimeout(poll,Math.max(15,(rOpen?50:100)-(performance.now()-t0)));}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden){poll();hpoll();}});
 let gOpen=false,rOpen=true,H0=null,R0=null;      // the RTA starts open, the graph closed
 try{gOpen=localStorage.getItem("spl_graph")==="1";rOpen=localStorage.getItem("spl_rta")!=="0"}catch(e){}
 function save(k,on){try{localStorage.setItem(k,on?"1":"0")}catch(e){}}
@@ -8391,11 +8417,14 @@ function layout(){const b=document.body.classList;b.toggle("g",gOpen);b.toggle("
  document.getElementById("rbtn").textContent=rOpen?"▴ RTA":"▾ RTA";redraw();}
 function redraw(){if(gOpen&&H0)draw(H0);if(rOpen&&R0)drawR(R0);}
 document.getElementById("gbtn").onclick=()=>{gOpen=!gOpen;save("spl_graph",gOpen);layout();hpoll();};
-document.getElementById("rbtn").onclick=()=>{rOpen=!rOpen;save("spl_rta",rOpen);layout();rpoll();};
+document.getElementById("rbtn").onclick=()=>{rOpen=!rOpen;save("spl_rta",rOpen);layout();poll();};
 window.addEventListener("resize",redraw);
-function canvas(id){const c=document.getElementById(id),dpr=window.devicePixelRatio||1;
- const W=c.clientWidth,H=c.clientHeight;if(!W||!H)return null;c.width=W*dpr;c.height=H*dpr;
- const x=c.getContext("2d");x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,W,H);return [x,W,H];}
+/* the canvas is only re-made when its size changes: doing that every frame is what bogs a browser down */
+function canvas(id){const c=document.getElementById(id),dpr=Math.min(window.devicePixelRatio||1,2);
+ const W=c.clientWidth,H=c.clientHeight;if(!W||!H)return null;
+ const w=Math.round(W*dpr),h=Math.round(H*dpr);if(c.width!==w||c.height!==h){c.width=w;c.height=h;}
+ const x=c.getContext("2d",{alpha:false});x.setTransform(1,0,0,1,0,0);x.fillStyle="#121417";x.fillRect(0,0,w,h);
+ x.lineWidth=1;x.setLineDash([]);x.globalAlpha=1;x.setTransform(dpr,0,0,dpr,0,0);return [x,W,H];}
 function draw(h){const cv=canvas("cv");if(!cv)return;const [x,W,H]=cv;
  const L=34,R=W-16,T=7,B=H-16,vals=h.pts.map(p=>p[1]).filter(v=>v!=null);
  const sv=[...vals].sort((a,b)=>a-b),low=sv.length>=20?sv[Math.floor(sv.length*.02)]:(sv.length?sv[0]:h.warn);
@@ -8418,7 +8447,7 @@ function draw(h){const cv=canvas("cv");if(!cv)return;const [x,W,H]=cv;
  for(const [t,v] of h.pts){if(v==null||t<-h.secs){pen=false;continue}
   if(pen)x.lineTo(X(t),y(v));else{x.moveTo(X(t),y(v));pen=true}}
  x.stroke();x.lineWidth=1;}
-async function hpoll(){if(!gOpen)return;
+async function hpoll(){if(!gOpen||document.hidden)return;
  try{const r=await fetch("/hist",{cache:"no-store"});H0=await r.json();draw(H0)}catch(e){}
  clearTimeout(window._ht);window._ht=setTimeout(hpoll,1000);}
 /* same picture as the app's RTA panel: bars or line, peaks, frozen trace, target curve, feedback flags */
@@ -8439,8 +8468,10 @@ function drawR(d){const cv=canvas("rv");if(!cv)return;const [x,W,H]=cv,L=34,R=W-
   x.strokeStyle="#6cb4ff";x.lineWidth=2.2;path(d.levels);x.stroke();x.lineWidth=1;
   x.fillStyle="#ff4d4d";for(const i of fb){x.beginPath();x.arc(cx(i),y(d.levels[i]),4,0,7);x.fill();}
  }else{g.addColorStop(0,"#3b7dc4");g.addColorStop(1,"#7dbdff");const gap=bw>=4?1:0;
-  d.levels.forEach((v,i)=>{x.fillStyle=fb.has(i)?"#ff4d4d":g;x.fillRect(L+i*bw+gap,y(v),bw-2*gap,B-y(v));
-   if(d.peaks){x.fillStyle="#e8e8e8";x.fillRect(L+i*bw+gap,y(d.peaks[i])-1,bw-2*gap,2);}});}
+  const bars=(c,on,a,f)=>{x.fillStyle=c;x.beginPath();        // one fill for all bars of a colour
+   a.forEach((v,i)=>{if(on(i))x.rect(L+i*bw+gap,f?B:y(v)-1,bw-2*gap,f?y(v)-B:2);});x.fill();};
+  bars(g,i=>!fb.has(i),d.levels,1);if(fb.size)bars("#ff4d4d",i=>fb.has(i),d.levels,1);
+  if(d.peaks)bars("#e8e8e8",()=>true,d.peaks,0);}
  if(d.target){x.strokeStyle="#3ddc84";x.lineWidth=2;x.setLineDash([6,4]);path(d.target);x.stroke();x.setLineDash([]);}
  if(d.ref){x.strokeStyle="#ffcc33";x.lineWidth=1.8;path(d.ref);x.stroke();}
  x.lineWidth=1;x.textAlign="left";let lx=L+6;
@@ -8455,10 +8486,7 @@ function drawR(d){const cv=canvas("rv");if(!cv)return;const [x,W,H]=cv,L=34,R=W-
  for(const [f,t] of [[31.5,"31"],[63,"63"],[125,"125"],[250,"250"],[500,"500"],[1000,"1k"],[2000,"2k"],[4000,"4k"],[8000,"8k"],[16000,"16k"]]){
   const p=cx(0)+(Math.log(f)-f0)/(f1-f0)*(cx(n-1)-cx(0));if(p-last<28||p<L||p>R)continue;last=p;x.fillText(t,p,B+2);}
 }
-async function rpoll(){if(!rOpen)return;
- try{const r=await fetch("/rta",{cache:"no-store"});R0=await r.json()}catch(e){R0={wait:"no connection to ServiceSPL"}}
- drawR(R0);clearTimeout(window._rt);window._rt=setTimeout(rpoll,120);}
-layout();hpoll();rpoll();
+layout();hpoll();poll();
 </script></body></html>"""
 
 
@@ -8470,23 +8498,33 @@ class WebView:
         self.hist = {"secs": 300, "pts": [], "bands": [], "warn": 95, "alarm": 100}   # for the graph, ~1/s
         self.rta = {}                    # for the RTA; only kept up to date while a browser asks for it
         self._rta_asked = -1e9
+        self.closed = False
         page = (WEB_PAGE.replace("__SVG__", json.dumps(THUMB_SVG)).replace("__NUDGE__", json.dumps(THUMB_NUDGE))
                 .replace("__FADER__", json.dumps(FADER_SVG)).encode())
         view = self
 
         class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"        # keep the connection open: the page asks 20 times a second
+            timeout = 10                         # drop a connection nobody uses
+            wbufsize = -1                        # headers + body leave in one packet (flushed after each request)
+            disable_nagle_algorithm = True
+
             def do_GET(self):
+                if view.closed:                  # Web view was switched off: don't keep serving old numbers
+                    self.close_connection = True
+                    return
                 if self.path.startswith("/api/json"):
                     body, ctype = json.dumps(view.api).encode(), "application/json"
                 elif self.path.startswith("/api/level"):
                     body, ctype = str(view.api.get("level", "--.-")).encode(), "text/plain; charset=utf-8"
                 elif self.path.startswith("/hist"):
                     body, ctype = json.dumps(view.hist).encode(), "application/json"
-                elif self.path.startswith("/rta"):
-                    view._rta_asked = time.monotonic()
-                    body, ctype = json.dumps(view.rta).encode(), "application/json"
                 elif self.path.startswith("/data"):
-                    body, ctype = json.dumps(view.state).encode(), "application/json"
+                    d = view.state
+                    if "rta" in self.path:       # /data?rta: the level and the RTA in one go
+                        view._rta_asked = time.monotonic()
+                        d = dict(d, rta=view.rta)
+                    body, ctype = json.dumps(d).encode(), "application/json"
                 else:
                     body, ctype = page, "text/html; charset=utf-8"
                 self.send_response(200)
@@ -8527,6 +8565,7 @@ class WebView:
         return [f"http://{i}:{self.port}" for i in ips] or [f"http://localhost:{self.port}"]
 
     def stop(self):
+        self.closed = True
         self.httpd.shutdown()
         self.httpd.server_close()
 
