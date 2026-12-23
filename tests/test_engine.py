@@ -331,6 +331,10 @@ def test_schedule_plans():
     ok("web level alone doesn't start the RTA", "rta" not in body and not web.rta_wanted())
     con.request("GET", "/data?rta"); body = json.load(con.getresponse())
     ok("web RTA wanted once a browser asks", body["rta"] == {} and body["state"] == "off" and web.rta_wanted())
+    w.tick()
+    con.request("GET", "/data?&speed"); body = json.load(con.getresponse())
+    ok("web speed readout", body["speed"]["version"] == sm.APP_VERSION and body["speed"]["gap"] is not None, str(body["speed"]))
+    ok("App Nap is off on a Mac", sm.keep_awake() == (sys.platform == "darwin"))
     w._imported = True
     web.stop(); w.web = None
     try:

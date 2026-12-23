@@ -69,6 +69,8 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'ServiceSPL measures sound level from your microphone.'" "$PL" \
             || /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription 'ServiceSPL measures sound level from your microphone.'" "$PL"
           /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PL" || true
+          # no App Nap: macOS must not slow the meter down while its window is behind a browser
+          /usr/libexec/PlistBuddy -c "Add :NSAppSleepDisabled bool true" "$PL" || true
           codesign --force --deep --sign - "$APP"
           codesign --verify --deep --strict "$APP"
           echo "--- architecture check (every binary must list arm64) ---"

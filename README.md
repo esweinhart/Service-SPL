@@ -437,6 +437,7 @@ without a PA. On the RT60 tab it also offers **Simulate a pop**.
 | Nothing in OneDrive | Settings → Logging: auto-save folder set? Is OneDrive signed in and syncing? Files land under `ServiceSPL/<year>/<date>`. |
 | Schedule didn't start | The app must be open (it can be minimized or in mini mode). Check the window's days/date and that it's ticked On. |
 | Pink noise: no sound | Pick the right **Speakers out of** device and channels; check the Mac's output volume and that the speakers are up. For ASIO, only the chosen channels are opened. |
+| Web view lags | Press **S** on the page (or add `?speed` to its address) for a speed readout. **app** should be about 20/s: lower means the computer running ServiceSPL can't keep up. A high **network** time or a climbing count of **stalls** points to the connection (usually Wi-Fi; try a cable). A low **page** rate with a long **drawing** time points to the browser; collapse the RTA there. |
 | Web view: page won't load | Same network? Allow incoming connections on the Mac. Try another port in Settings → Integrations. |
 
 ---
