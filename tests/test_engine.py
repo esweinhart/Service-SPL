@@ -227,9 +227,95 @@ def test_v21_helpers():
     ok("old theater settings dropped", "theater" not in sm.merge_cfg({"theater": {"layout": "5.1"}}))
 
 
+class FakePco:
+    """Two Christmas Eve plans in one folder, same date and title, plus one with its own title."""
+    def __init__(self, day):
+        self.day = day
+
+    def get(self, path, **params):
+        if path.endswith("/plan_times"):
+            name = {"11": "Chapel", "12": "Main room"}[path.split("/")[4]]
+            return {"data": [{"attributes": {"time_type": "service", "name": name,
+                                             "starts_at": f"{self.day}T17:00:00Z"}}]}
+        if params["filter"] == "past":
+            return {"data": []}
+        text = f"{self.day:%B} {self.day.day}, {self.day.year}"
+        return {"data": [{"id": i, "attributes": {"dates": text, "title": t, "sort_date": f"{self.day}T17:00:00Z"}}
+                         for i, t in (("11", "Christmas"), ("12", "Christmas"), ("13", "Kids"))]}
+
+
+def test_schedule_plans():
+    import datetime
+    from PySide6 import QtWidgets
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    today = datetime.date.today()
+    cl = sm.PcoClient("a", "b")
+    cl.get = FakePco(today).get
+    plans = cl.plans("7")
+    labels = [p[1] for p in plans]
+    ok("same-named plans get told apart", len(set(labels)) == 3 and "Chapel" in labels[0] and "#12" in labels[1]
+       and "#" not in labels[2], str(labels))
+    ok("plan date", sm.plan_date(labels[0]) == today.isoformat() and sm.plan_date("December 24 & 25, 2026 · X") == "")
+
+    a = dict(on=True, days=[3], date="2026-12-24", start="17:00", stop="18:00")
+    ok("overlap: same date", sm.windows_overlap(a, dict(a, start="17:30", stop="19:00")))
+    ok("overlap: back to back is fine", not sm.windows_overlap(a, dict(a, start="18:00", stop="19:00")))
+    ok("overlap: one-off vs weekly", sm.windows_overlap(a, dict(a, date="")) and
+       not sm.windows_overlap(a, dict(a, date="", days=[6])))
+
+    d = tempfile.mkdtemp()
+    sm.CFG_DIR, sm.CFG_PATH = d, os.path.join(d, "config.json")
+    with open(sm.CFG_PATH, "w") as f:
+        json.dump({"menubar": False}, f)
+    w = sm.MainWindow()
+    pp = w.pco_panel
+    pp.client = cl
+    pp.st.blockSignals(True); pp.st.addItem("Special Services", "7"); pp.st.blockSignals(False)
+    # an entry saved by an older version has no plan: still "upcoming"
+    w.cfg["schedule"] = [dict(on=True, days=[6], date="", start="09:00", stop="10:00", pco_st="7", name="Old")]
+    dlg = sm.ScheduleDialog(w.cfg, w)
+    ok("old entries stay on the upcoming plan", dlg.entries()[0]["pco_plan"] is None)
+    cell = dlg.table.cellWidget(0, 2)
+    cell.plan.load()
+    cell.plan.setCurrentIndex(cell.plan.findData("12"))
+    e = dlg.entries()[0]
+    ok("picked plan is saved with its date", e["pco_plan"] == "12" and e["date"] == today.isoformat(), str(e))
+    dlg.apply()
+    dlg2 = sm.ScheduleDialog(w.cfg, w)
+    ok("picked plan survives reopening", dlg2.entries() == dlg.entries())
+    dlg2.table.cellWidget(0, 2).fold.setCurrentIndex(0)
+    ok("changing the folder clears the plan", dlg2.entries()[0]["pco_plan"] is None)
+    # the scheduler follows exactly that plan, not the first of the day
+    now = datetime.datetime.now()
+    w.cfg["schedule"][0].update(start="00:00", stop="23:59", date=now.strftime("%Y-%m-%d"))
+    started = []
+    w.running, w.new_session = lambda: True, lambda confirm=False: None
+    w.log_btn.click = lambda: started.append(1)
+    w.check_schedule()
+    ok("scheduler follows the picked plan", pp.follower.plan == "12" and pp.follow.isChecked() and started == [1],
+       str(pp.follower.plan))
+    w.cfg["schedule"][0]["pco_plan"] = None
+    w.sched_key = None
+    w.check_schedule()
+    ok("scheduler: automatic takes the first of the day", pp.follower.plan == "11", str(pp.follower.plan))
+    pp.follower.stop()
+    del w.running
+
+    # web view RTA
+    web = w.web = sm.WebView(0)
+    port = web.httpd.server_address[1]
+    import urllib.request
+    ok("web RTA idle until asked", not web.rta_wanted())
+    body = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/rta"))
+    ok("web RTA wanted once a browser asks", body == {} and web.rta_wanted())
+    w._imported = True
+    web.stop(); w.web = None
+    w.close()
+
+
 if __name__ == "__main__":
     for t in (test_true_peak, test_rta, test_rta_resolutions_and_scale, test_cal_file, test_dose, test_pink, test_ln, test_eq_and_osc,
-              test_cal_formats, test_settings_backup, test_v21_helpers):
+              test_cal_formats, test_settings_backup, test_v21_helpers, test_schedule_plans):
         print(t.__name__)
         t()
     print("All engine checks passed.")

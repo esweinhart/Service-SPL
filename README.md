@@ -285,8 +285,11 @@ No Planning Center? **Start item manually…** does the same with names you type
   Give a window a **Service name** (e.g. "Classic Service") and the Date / Service box becomes "11.29.2026 Classic
   Service" when it starts. Whatever is in that box is added to the end of the log CSV, PDF report and session CSV file names.
   Pick a **Planning Center folder** (service type) for a window and when it starts ServiceSPL picks that folder's plan
-  for today (or the next upcoming one), follows it Live, and names the dated save folder after it. Planning Center must
-  be set up in its panel (the keys are remembered).
+  for today (or the next upcoming one). Or open the drop-down under the folder and choose **one exact plan**, for
+  one-offs and days with several plans in the same folder; its date is filled in for you. Either way it follows the plan
+  Live and names the dated save folder after it. Planning Center must be set up in its panel (the keys are remembered).
+  **Two services at the same time in different rooms:** ServiceSPL logs one at a time, so run it on a computer (with a
+  mic) in each room and choose that room's exact plan in each schedule.
 - **Auto-save folder** (Settings → Logging & reports): press **Find OneDrive** (or Browse). Logs, the PDF report and the
   session CSV then go to
 
@@ -310,6 +313,8 @@ The menu bar shows `● 87.3` with the dot in green / yellow / red. Click it for
 **Mini meter graph:** click **▾** on the mini meter (or right-click → Level graph) to fold open the level history graph, **▴** to close it. It remembers how you left it.
 
 **Web view graph:** the web page has a **▾ graph** button (top left) that opens the same level graph with your target bands under the number; **▴ graph** closes it. Each browser remembers its own choice.
+
+**Web view RTA:** the live RTA shows under the number too. **▴ RTA** (top left) collapses it, **▾ RTA** brings it back, and each browser remembers. It uses the app's RTA panel settings (weighting, speed, resolution, bars / line, scale, frozen trace, target curve, feedback flags) and works even when that panel is hidden. With the graph open too, they sit side by side (stacked on a phone held upright).
 
 ### Bitfocus Companion (Stream Deck)
 Also in the app: **Help → Guide → Stream Deck (Companion)**.
