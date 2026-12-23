@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -2649,6 +2649,18 @@ class RtaWidget(QtWidgets.QWidget):
         self._anchor = None
         self.auto.reset()
 
+    def web_data(self, title):
+        """What the panel shows right now, as plain numbers for the web view's RTA."""
+        r1 = lambda a: [round(float(v), 1) for v in a]
+        n = len(self.levels)
+        lo, hi = self._range()
+        tgt = self._target_curve()
+        return {"title": title, "view": self.view, "lo": lo, "hi": hi, "labels": self.labels, "fc": r1(self.fc),
+                "levels": r1(self.levels), "peaks": None if self.peak_mode == "Off" else r1(self.shown_peaks()),
+                "target": None if tgt is None else r1(tgt),
+                "ref": r1(self.ref) if self.ref is not None and len(self.ref) == n else None,
+                "fb": list(self.fb_now)}
+
     def _range(self):
         if self.scale != "Auto":
             try:
@@ -3505,7 +3517,9 @@ class RtaPanel(QtWidgets.QWidget):
     def tick(self, e):
         """Called every GUI tick with the running engine (or None). Feeds the RTA and the spectrogram."""
         rta_on, spec_on = self.active(), self._shown(self.spectro)
-        if e is None or not (rta_on or spec_on):
+        web = self.main.web
+        web_on = web is not None and web.rta_wanted()      # a browser has the web view's RTA open
+        if e is None or not (rta_on or spec_on or web_on):
             if e is not None:
                 e.rta, e.tap = None, None
             return
@@ -3524,8 +3538,10 @@ class RtaPanel(QtWidgets.QWidget):
         c = self.main.cfg
         ms = e.rta.levels(c["rta_speed"])
         lv = 10 * np.log10(np.maximum(ms, 1e-20)) + e.offset + weighting_db(c["rta_weight"], e.rta.fc)
-        if rta_on:
+        if rta_on or web_on:
             self.rta.set_data(e.rta.labels, lv, e.rta.fc)
+        if web_on:
+            web.rta = self.rta.web_data(f"{self.res.currentText()} oct · {c['rta_weight']} · {self.sp.currentText()}")
         if e.tap:
             blocks, e.tap[:] = list(e.tap), []
             top = float(np.nanmax(lv)) if len(lv) else 100
@@ -4877,7 +4893,7 @@ class PcoClient:
 
     def plans(self, st):
         out = []
-        for flt, order, n in (("past", "-sort_date", 2), ("future", "sort_date", 6)):
+        for flt, order, n in (("past", "-sort_date", 5), ("future", "sort_date", 25)):
             d = self.get(f"/service_types/{st}/plans", filter=flt, order=order, per_page=n)
             for x in d.get("data", []):
                 a = x["attributes"]
@@ -4885,7 +4901,25 @@ class PcoClient:
                                                a.get("series_title") or "") if s)
                 out.append((x["id"], label or x["id"], a.get("sort_date") or ""))
         out.sort(key=lambda p: p[2])
-        return out
+        out = list({p[0]: p for p in out}.values())       # a plan can be in both lists on the day itself
+        names = [p[1] for p in out]
+        return [(pid, f"{label} · {self.plan_hint(st, pid)}" if names.count(label) > 1 else label, sd_)
+                for pid, label, sd_ in out]
+
+    def plan_hint(self, st, plan):
+        """Tells apart plans that share a date and title: their service times, plus the plan number
+        (the one at the end of the plan's web address)."""
+        bits = []
+        try:
+            for x in self.get(f"/service_types/{st}/plans/{plan}/plan_times", per_page=25).get("data", []):
+                a = x["attributes"]
+                if a.get("time_type") != "service" or not a.get("starts_at"):
+                    continue
+                t = datetime.datetime.fromisoformat(a["starts_at"].replace("Z", "+00:00")).astimezone()
+                bits.append(" ".join(b for b in (a.get("name"), ampm(t.strftime("%H:%M"))) if b))
+        except Exception:
+            pass                                          # the number alone still tells them apart
+        return " · ".join([", ".join(bits)] * bool(bits) + [f"#{plan}"])
 
     def live_item(self, st, plan):
         """Current Live item: (item_id, title) or (None, None) when Live isn't running."""
@@ -5153,6 +5187,58 @@ def schedule_window(entry, now):
     return a <= x < b if a < b else False
 
 
+def windows_overlap(a, b):
+    """True when two schedule entries would both want to log at the same moment."""
+    if not (a.get("on", True) and b.get("on", True)):
+        return False
+    if not (a["start"] < b["stop"] and b["start"] < a["stop"]):
+        return False
+    if a.get("date") and b.get("date"):
+        return a["date"] == b["date"]
+    for one, other in ((a, b), (b, a)):
+        if one.get("date"):
+            try:
+                return datetime.date.fromisoformat(one["date"]).weekday() in other.get("days", [])
+            except ValueError:
+                return False
+    return bool(set(a.get("days", [])) & set(b.get("days", [])))
+
+
+def plan_date(label):
+    """'December 24, 2026 · Chapel' -> '2026-12-24'; '' when the plan covers several days or has no date."""
+    try:
+        return datetime.datetime.strptime(label.split(" · ")[0].strip(), "%B %d, %Y").strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
+
+
+class PlanCombo(QtWidgets.QComboBox):
+    """Plan drop-down of a schedule row. Asks for the folder's plans the first time it is opened."""
+    AUTO = "Upcoming plan (automatic)"
+
+    def __init__(self, load):
+        super().__init__()
+        self.load = load                 # fills the list
+        self.addItem(self.AUTO, None)
+
+    def set_plans(self, plans):
+        """Fill with (id, label); keeps the current pick, even if it isn't in the new list."""
+        cur, text = self.currentData(), self.currentText()
+        self.blockSignals(True)
+        self.clear()
+        self.addItem(self.AUTO, None)
+        for pid, label in plans:
+            self.addItem(label, pid)
+        if cur and self.findData(cur) < 0:
+            self.addItem(text, cur)
+        self.setCurrentIndex(max(0, self.findData(cur)))
+        self.blockSignals(False)
+
+    def showPopup(self):
+        self.load()
+        super().showPopup()
+
+
 class ScheduleDialog(QtWidgets.QDialog):
     """Edit recurring (weekly) or one-off logging windows."""
     DAY_LETTERS = ["M", "T", "W", "T", "F", "S", "S"]
@@ -5160,7 +5246,7 @@ class ScheduleDialog(QtWidgets.QDialog):
     def __init__(self, cfg, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Logging schedule")
-        self.setMinimumWidth(1180)
+        self.setMinimumWidth(1240)
         self.setMinimumHeight(320)
         self.cfg = cfg
         v = QtWidgets.QVBoxLayout(self)
@@ -5169,17 +5255,22 @@ class ScheduleDialog(QtWidgets.QDialog):
         intro.setWordWrap(True)
         v.addWidget(intro)
         self.table = QtWidgets.QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels(["On", "Service name", "Planning Center folder", "Days",
-                                              "Date (one-off)", "Start", "Stop", "New session + report", ""])
+        self.table.setHorizontalHeaderLabels(["On", "Service name", "Planning Center folder + plan", "Days",
+                                              "Date (one-off)", "Start", "Stop", "New session\n+ report", ""])
         # Planning Center service types (folders), from the Planning Center panel once it's connected
         pco = getattr(parent, "pco_panel", None)
         self.folders = [(pco.st.itemData(i), pco.st.itemText(i)) for i in range(pco.st.count())] if pco else []
+        self.client = pco.client if pco else None
+        self.plans = {}                  # folder id -> [(plan id, label)], fetched once per opening
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
         v.addWidget(self.table, 1)
+        self.note = QtWidgets.QLabel(""); self.note.setWordWrap(True); self.note.hide()
+        self.note.setStyleSheet(f"color:{T['yellow']};")
+        v.addWidget(self.note)
         b = QtWidgets.QHBoxLayout()
         add = QtWidgets.QPushButton("+ Add window"); add.clicked.connect(lambda: self.add_row({}))
         b.addWidget(add); b.addStretch()
@@ -5211,14 +5302,32 @@ class ScheduleDialog(QtWidgets.QDialog):
         fold = QtWidgets.QComboBox()
         fold.addItem("—", None)
         for fid, fname in self.folders:
-            fold.addItem(f"{fname} · upcoming plan", fid)
+            fold.addItem(fname, fid)
         if e.get("pco_st") and fold.findData(e["pco_st"]) < 0:     # saved, but Planning Center isn't connected now
-            fold.addItem(f"{e.get('pco_st_name') or e['pco_st']} · upcoming plan", e["pco_st"])
+            fold.addItem(e.get("pco_st_name") or e["pco_st"], e["pco_st"])
         fold.setCurrentIndex(max(0, fold.findData(e.get("pco_st"))))
-        fold.setToolTip("When this window starts, pick this Planning Center folder's plan for today (or the next "
-                        "one) and follow it Live. " + ("" if self.folders else
-                                                        "Connect Planning Center in its panel to list your folders."))
-        self.table.setCellWidget(r, 2, fold)
+        fold.setToolTip("When this window starts, follow a plan from this Planning Center folder Live. "
+                        + ("" if self.folders else "Connect Planning Center in its panel to list your folders."))
+        plan = PlanCombo(lambda: self.load_plans(fold, plan))
+        plan.setToolTip("Upcoming plan: today's plan, or the next one, is picked when the window starts.\n"
+                        "Or choose one exact plan, e.g. when two services share a day and a folder.")
+        plan.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        plan.setMinimumContentsLength(22)
+        if e.get("pco_st") and e.get("pco_plan"):
+            plan.addItem(e.get("pco_plan_label") or f"#{e['pco_plan']}", e["pco_plan"])
+            plan.setCurrentIndex(1)
+        plan.setEnabled(bool(fold.currentData()))
+
+        def folder_changed():
+            plan.setCurrentIndex(0)       # a plan belongs to one folder
+            plan.set_plans([])
+            plan.setEnabled(bool(fold.currentData()))
+        fold.currentIndexChanged.connect(folder_changed)
+        cell = QtWidgets.QWidget(); cv = QtWidgets.QVBoxLayout(cell)
+        cv.setContentsMargins(4, 4, 4, 4); cv.setSpacing(4)
+        cv.addWidget(fold); cv.addWidget(plan)
+        cell.fold, cell.plan = fold, plan
+        self.table.setCellWidget(r, 2, cell)
         days = QtWidgets.QWidget(); h = QtWidgets.QHBoxLayout(days); h.setContentsMargins(4, 2, 4, 2); h.setSpacing(3)
         sel = e.get("days", [6])
         days.buttons = []
@@ -5233,6 +5342,7 @@ class ScheduleDialog(QtWidgets.QDialog):
         self.table.setCellWidget(r, 3, days)
         date = QtWidgets.QLineEdit(e.get("date", "")); date.setPlaceholderText("YYYY-MM-DD")
         self.table.setCellWidget(r, 4, date)
+        plan.currentIndexChanged.connect(lambda _=0: self.plan_picked(plan, date))
         for c, key, dflt in ((5, "start", "09:00"), (6, "stop", "12:30")):
             te = QtWidgets.QTimeEdit(QtCore.QTime.fromString(e.get(key, dflt), "HH:mm"))
             te.setDisplayFormat("h:mm AP")
@@ -5249,6 +5359,57 @@ class ScheduleDialog(QtWidgets.QDialog):
         self.table.resizeRowsToContents()
         self.table.resizeColumnsToContents()
 
+    def say(self, text):
+        self.note.setText(text)
+        self.note.setVisible(bool(text))
+
+    def load_plans(self, fold, plan):
+        """List the folder's plans from yesterday on (called when a plan drop-down is opened)."""
+        st = fold.currentData()
+        if not st:
+            return
+        if st not in self.plans:
+            if self.client is None:
+                self.say("Connect Planning Center in its panel to list this folder's plans.")
+                return
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            try:
+                since = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+                self.plans[st] = [(pid, label) for pid, label, sd_ in self.client.plans(st) if sd_[:10] >= since]
+                self.say("" if self.plans[st] else "That folder has no upcoming plans.")
+            except Exception as ex:
+                self.say(f"Couldn't load the plans: {pco_error_text(ex)}")
+                return
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+        plan.set_plans(self.plans[st])
+
+    def plan_picked(self, plan, date):
+        """One exact plan means one exact day: fill in the one-off date."""
+        if not plan.currentData():
+            return
+        d = plan_date(plan.currentText())
+        if d:
+            date.setText(d)
+        self.say("" if d else "Type the one-off date for that plan (it has no single date in Planning Center).")
+
+    def accept(self):
+        rows = self.entries()
+        for e in rows:
+            if e["on"] and e["pco_plan"] and not e["date"]:
+                self.say(f"“{e['pco_plan_label']}” is one exact plan, so it needs a one-off date.")
+                return
+        for i, a in enumerate(rows):
+            for b in rows[i + 1:]:
+                if windows_overlap(a, b):
+                    na, nb = (x["name"] or x["pco_plan_label"] or x["pco_st_name"] or "Unnamed window" for x in (a, b))
+                    if not ask_yes(self, "Two windows overlap",
+                                   f"“{na}” and “{nb}” overlap. ServiceSPL logs one service at a time, so only the "
+                                   "one higher in the list runs while they overlap.\n\nFor two rooms at once, "
+                                   "run ServiceSPL on a computer in each room.\n\nSave anyway?"):
+                        return
+        super().accept()
+
     def remove_row_of(self, w):
         for r in range(self.table.rowCount()):
             cell = self.table.cellWidget(r, 8)
@@ -5257,19 +5418,24 @@ class ScheduleDialog(QtWidgets.QDialog):
                 return
 
     def apply(self):
+        self.cfg["schedule"] = self.entries()
+
+    def entries(self):
         out = []
         for r in range(self.table.rowCount()):
             days = [i for i, b in enumerate(self.table.cellWidget(r, 3).buttons) if b.isChecked()]
-            fold = self.table.cellWidget(r, 2)
+            fold, plan = self.table.cellWidget(r, 2).fold, self.table.cellWidget(r, 2).plan
             out.append(dict(on=self.table.cellWidget(r, 0).inner.isChecked(), days=days,
                             name=self.table.cellWidget(r, 1).text().strip(),
                             pco_st=fold.currentData(),
-                            pco_st_name=fold.currentText().replace(" · upcoming plan", "") if fold.currentData() else "",
+                            pco_st_name=fold.currentText() if fold.currentData() else "",
+                            pco_plan=plan.currentData(),
+                            pco_plan_label=plan.currentText() if plan.currentData() else "",
                             date=self.table.cellWidget(r, 4).text().strip(),
                             start=self.table.cellWidget(r, 5).time().toString("HH:mm"),
                             stop=self.table.cellWidget(r, 6).time().toString("HH:mm"),
                             report=self.table.cellWidget(r, 7).inner.isChecked()))
-        self.cfg["schedule"] = out
+        return out
 
 
 def ampm(hhmm):
@@ -5993,7 +6159,10 @@ instead of cancel. It also checks for echoes that cause comb filtering.</li>
     ("Logging & reports", """<h2>Logging, schedules and reports</h2>
 <ul><li><b>⏺ Log</b> writes a CSV every 1 s / 10 s / 1 min with Leq, max, peak, LA10/90, dose, markers and the current
 Planning Center item.</li>
-<li><b>Schedule…</b> (Session panel) starts and stops logging by itself, e.g. every Sunday 8:30 AM – 12:30 PM. Each item has a 🗑 button to remove it.</li>
+<li><b>Schedule…</b> (Session panel) starts and stops logging by itself, e.g. every Sunday 8:30 AM – 12:30 PM. Each item has a 🗑 button to remove it.
+Under the Planning Center folder, leave <b>Upcoming plan</b> or choose <b>one exact plan</b>; that fills in its date.</li>
+<li><b>Two services at once in different rooms</b>: ServiceSPL logs one at a time, so run it on a computer (with a mic) in
+each room and choose that room's plan in each schedule.</li>
 <li><b>Auto-save folder</b> (Settings → Logging): point it at your OneDrive folder. Logs, the session CSV and the PDF
 report are saved there in dated folders (YYYY / YYYY-MM-DD - plan) and OneDrive syncs them.</li>
 <li><b>PDF report</b>: summary, time history, markers, alarms and per-item levels for the service.</li></ul>"""),
@@ -6038,7 +6207,9 @@ port, so don't run another OSC listener on 12321 on the Companion machine.</li>
     ("NDI & web view", """<h2>NDI and web view</h2>
 <ul><li><b>NDI</b>: the <b>NDI</b> toolbar button sends just the meter graphic as an NDI source named “ServiceSPL” for your
 switcher. Needs the free NDI Tools/runtime installed. Tick “transparent background” for a key-able overlay.</li>
-<li><b>Web view</b>: shows the big number in any browser on the network; <code>/api/json</code> and <code>/api/level</code>
+<li><b>Web view</b>: shows the big number in any browser on the network, with the <b>RTA</b> and the <b>level graph</b>
+under it. The ▴ / ▾ buttons at the top left close and open each one. The RTA uses the settings from the app's RTA panel, and
+works even when that panel is hidden; <code>/api/json</code> and <code>/api/level</code>
 give the numbers to other software.</li></ul>"""),
     ("Planning Center", """<h2>Planning Center Services Live: setup</h2>
 <p>ServiceSPL follows <b>Services Live</b>: whenever whoever runs Live advances to the next item, ServiceSPL starts a new
@@ -8029,9 +8200,9 @@ class PcoPanel(QtWidgets.QWidget):
                 pick = i
         self.plan.setCurrentIndex(pick)
 
-    def use_upcoming(self, st):
-        """Scheduler: switch to this folder (service type), pick today's plan (or the next upcoming one) and
-        follow it Live. Returns the plan label, or raises with the reason."""
+    def use_plan(self, st, plan=None, label=""):
+        """Scheduler: switch to this folder (service type), pick the given plan, or today's (or the next upcoming)
+        one when plan is None, and follow it Live. Returns the plan label, or raises with the reason."""
         if self.client is None:
             self.connect_pco(quiet=True)
         if self.client is None:
@@ -8043,14 +8214,15 @@ class PcoPanel(QtWidgets.QWidget):
             self.st.setCurrentIndex(i)            # loads its plans
         else:
             self.load_plans()
-        plans = self.client.plans(st)
-        today = datetime.date.today().isoformat()
-        up = [p_ for p_ in plans if (p_[2] or "")[:10] >= today]
-        if not up:
-            raise RuntimeError("no plan for today or later in that folder")
-        j = self.plan.findData(up[0][0])
+        if plan is None:
+            today = datetime.date.today().isoformat()
+            up = [p_ for p_ in self.client.plans(st) if (p_[2] or "")[:10] >= today]
+            if not up:
+                raise RuntimeError("no plan for today or later in that folder")
+            plan, label = up[0][:2]
+        j = self.plan.findData(plan)
         if j < 0:
-            self.plan.addItem(up[0][1], up[0][0]); j = self.plan.count() - 1
+            self.plan.addItem(label or f"#{plan}", plan); j = self.plan.count() - 1
         self.plan.setCurrentIndex(j)
         if self.follow.isChecked():
             self.follow.setChecked(False)
@@ -8160,18 +8332,20 @@ html,body{margin:0;height:100%;background:#121417;color:#e8e8e8;
 /* thumb and number sit together in the middle and scale with the window (any width or height) */
 #wrap{display:flex;align-items:center;justify-content:center;height:100%;padding:0 2vw;
   gap:min(2vw,3vh);box-sizing:border-box}
-/* level graph (open / close with the ▾ / ▴ button, remembered per browser) */
-#graph{display:none;height:38vh;padding:0 2vw 1vh;box-sizing:border-box}
-#graph canvas{width:100%;height:100%;display:block}
-body.g #wrap{height:62vh} body.g #graph{display:block}
-body.g #thumb{height:min(44vh,18vw)} body.g #val{font-size:min(36vh,14vw)} body.g #sub{font-size:min(6vh,2.4vw)}
-#gbtn{position:fixed;top:1.5vh;left:1.5vw;background:#262a30;color:#8a9099;border:1px solid #3a3f47;
-  border-radius:6px;font-size:14px;padding:2px 10px;cursor:pointer;opacity:.7;z-index:2}
-#gbtn:hover{opacity:1;color:#e8e8e8}
+/* RTA and level graph under the number (open / close with the ▾ / ▴ buttons, remembered per browser) */
+#panels{display:none;height:38vh;padding:0 2vw 1vh;box-sizing:border-box;gap:1.5vw}
+#panels>div{display:none;flex:1 1 0;min-width:0;min-height:0}
+#panels canvas{width:100%;height:100%;display:block}
+body.p #wrap{height:62vh} body.p #panels{display:flex} body.g #graph,body.r #rta{display:block}
+body.p #thumb{height:min(44vh,18vw)} body.p #val{font-size:min(36vh,14vw)} body.p #sub{font-size:min(6vh,2.4vw)}
+#btns{position:fixed;top:1.5vh;left:1.5vw;display:flex;gap:6px;z-index:2}
+#btns button{background:#262a30;color:#8a9099;border:1px solid #3a3f47;
+  border-radius:6px;font-size:14px;padding:2px 10px;cursor:pointer;opacity:.7}
+#btns button:hover{opacity:1;color:#e8e8e8}
 #thumb{height:min(70vh,26vw);flex:none}
-#right{flex:none;text-align:left;min-width:0}
+#right{flex:0 1 auto;text-align:left;min-width:0}
 #val{font-family:Consolas,Menlo,monospace;font-weight:700;font-size:min(55vh,19vw);line-height:1;white-space:nowrap}
-#sub{color:#8a9099;font-size:min(9vh,3vw);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#sub{color:#8a9099;font-size:min(9vh,3vw)}
 #rec{position:fixed;top:2vh;right:2vw;background:#d42a2a;color:#fff;font:700 min(6vh,3vw) Helvetica,Arial,sans-serif;
   padding:.15em .6em;border-radius:1em;display:none;animation:blink 2s infinite}
 @keyframes blink{50%{opacity:.45}}
@@ -8182,12 +8356,16 @@ body.g #thumb{height:min(44vh,18vw)} body.g #val{font-size:min(36vh,14vw)} body.
  #right{text-align:center}
  #val{font-size:min(30vh,24vw)}
  #sub{font-size:min(5vh,5vw)}
+ /* both open: stacked, so each keeps the full width */
+ body.r.g #wrap{height:42vh} body.r.g #panels{height:58vh;flex-direction:column;gap:1vh}
+ body.r.g #thumb{height:min(16vh,24vw)} body.r.g #val{font-size:min(15vh,22vw)} body.r.g #sub{font-size:min(3vh,3.4vw)}
 }
 </style></head><body>
 <div id="rec">● REC</div>
 <div id="wrap"><div id="thumb"></div><div id="right"><div id="val">--.-</div><div id="sub">connecting…</div></div></div>
-<div id="graph"><canvas id="cv"></canvas></div>
-<button id="gbtn" title="Show / hide the level graph">▾ graph</button>
+<div id="panels"><div id="rta"><canvas id="rv"></canvas></div><div id="graph"><canvas id="cv"></canvas></div></div>
+<div id="btns"><button id="rbtn" title="Show / hide the RTA">▾ RTA</button><button id="gbtn"
+ title="Show / hide the level graph">▾ graph</button></div>
 <script>
 const SVG=__SVG__, NUDGE=__NUDGE__, FADER=__FADER__;
 const BG={good:"#2ea866",bad:"#e03b3b",off:"#3a3f47"};
@@ -8205,15 +8383,21 @@ async function poll(){
   document.getElementById("val").style.color="#8a9099";thumb("off");}
  setTimeout(poll,200);}
 poll();
-let gOpen=false;try{gOpen=localStorage.getItem("spl_graph")==="1"}catch(e){}
-function setG(on){gOpen=on;document.body.classList.toggle("g",on);
- document.getElementById("gbtn").textContent=on?"▴ graph":"▾ graph";
- try{localStorage.setItem("spl_graph",on?"1":"0")}catch(e){} if(on)hpoll();}
-document.getElementById("gbtn").onclick=()=>setG(!gOpen);
-function draw(h){const c=document.getElementById("cv"),dpr=window.devicePixelRatio||1;
- const W=c.clientWidth,H=c.clientHeight;if(!W||!H)return;c.width=W*dpr;c.height=H*dpr;
- const x=c.getContext("2d");x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,W,H);
- const L=34,R=W-16,T=4,B=H-16,vals=h.pts.map(p=>p[1]).filter(v=>v!=null);
+let gOpen=false,rOpen=true,H0=null,R0=null;      // the RTA starts open, the graph closed
+try{gOpen=localStorage.getItem("spl_graph")==="1";rOpen=localStorage.getItem("spl_rta")!=="0"}catch(e){}
+function save(k,on){try{localStorage.setItem(k,on?"1":"0")}catch(e){}}
+function layout(){const b=document.body.classList;b.toggle("g",gOpen);b.toggle("r",rOpen);b.toggle("p",gOpen||rOpen);
+ document.getElementById("gbtn").textContent=gOpen?"▴ graph":"▾ graph";
+ document.getElementById("rbtn").textContent=rOpen?"▴ RTA":"▾ RTA";redraw();}
+function redraw(){if(gOpen&&H0)draw(H0);if(rOpen&&R0)drawR(R0);}
+document.getElementById("gbtn").onclick=()=>{gOpen=!gOpen;save("spl_graph",gOpen);layout();hpoll();};
+document.getElementById("rbtn").onclick=()=>{rOpen=!rOpen;save("spl_rta",rOpen);layout();rpoll();};
+window.addEventListener("resize",redraw);
+function canvas(id){const c=document.getElementById(id),dpr=window.devicePixelRatio||1;
+ const W=c.clientWidth,H=c.clientHeight;if(!W||!H)return null;c.width=W*dpr;c.height=H*dpr;
+ const x=c.getContext("2d");x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,W,H);return [x,W,H];}
+function draw(h){const cv=canvas("cv");if(!cv)return;const [x,W,H]=cv;
+ const L=34,R=W-16,T=7,B=H-16,vals=h.pts.map(p=>p[1]).filter(v=>v!=null);
  const sv=[...vals].sort((a,b)=>a-b),low=sv.length>=20?sv[Math.floor(sv.length*.02)]:(sv.length?sv[0]:h.warn);
  let lo=Math.min(h.warn,...h.bands.map(b=>b.lo),low)-5,
      hi=Math.max(h.alarm,...(vals.length?vals:[h.alarm]))+3;
@@ -8234,11 +8418,47 @@ function draw(h){const c=document.getElementById("cv"),dpr=window.devicePixelRat
  for(const [t,v] of h.pts){if(v==null||t<-h.secs){pen=false;continue}
   if(pen)x.lineTo(X(t),y(v));else{x.moveTo(X(t),y(v));pen=true}}
  x.stroke();x.lineWidth=1;}
-let H0=null;window.addEventListener("resize",()=>{if(gOpen&&H0)draw(H0)});
 async function hpoll(){if(!gOpen)return;
  try{const r=await fetch("/hist",{cache:"no-store"});H0=await r.json();draw(H0)}catch(e){}
  clearTimeout(window._ht);window._ht=setTimeout(hpoll,1000);}
-setG(gOpen);
+/* same picture as the app's RTA panel: bars or line, peaks, frozen trace, target curve, feedback flags */
+function drawR(d){const cv=canvas("rv");if(!cv)return;const [x,W,H]=cv,L=34,R=W-6,T=7,B=H-16;
+ x.fillStyle="#1b1e23";x.fillRect(L,T,R-L,B-T);x.font="11px Helvetica,Arial";x.textBaseline="middle";
+ const n=d.levels?d.levels.length:0;
+ if(!n){x.fillStyle="#8a9099";x.textAlign="center";x.fillText(d.wait||"Turn the meter ON to see the RTA",(L+R)/2,(T+B)/2);return;}
+ const span=Math.max(d.hi-d.lo,10),bw=(R-L)/n,cx=i=>L+(i+.5)*bw;
+ const y=v=>B-(Math.min(Math.max(v,d.lo),d.hi)-d.lo)/span*(B-T);
+ const step=(B-T)/(span/10)<13?20:10;
+ for(let v=d.lo;v<=d.hi;v+=step){x.strokeStyle="#2a2e35";x.beginPath();x.moveTo(L,y(v));x.lineTo(R,y(v));x.stroke();
+  x.fillStyle="#8a9099";x.textAlign="right";x.fillText(v,L-4,y(v));}
+ const path=a=>{x.beginPath();a.forEach((v,i)=>i?x.lineTo(cx(i),y(v)):x.moveTo(cx(i),y(v)));};
+ const fb=new Set(d.fb),g=x.createLinearGradient(0,B,0,T);
+ if(d.view==="Line"){g.addColorStop(0,"rgba(77,163,255,.1)");g.addColorStop(1,"rgba(77,163,255,.45)");
+  path(d.levels);x.lineTo(cx(n-1),B);x.lineTo(cx(0),B);x.closePath();x.fillStyle=g;x.fill();
+  if(d.peaks){x.strokeStyle="#8a9099";x.setLineDash([4,3]);path(d.peaks);x.stroke();x.setLineDash([]);}
+  x.strokeStyle="#6cb4ff";x.lineWidth=2.2;path(d.levels);x.stroke();x.lineWidth=1;
+  x.fillStyle="#ff4d4d";for(const i of fb){x.beginPath();x.arc(cx(i),y(d.levels[i]),4,0,7);x.fill();}
+ }else{g.addColorStop(0,"#3b7dc4");g.addColorStop(1,"#7dbdff");const gap=bw>=4?1:0;
+  d.levels.forEach((v,i)=>{x.fillStyle=fb.has(i)?"#ff4d4d":g;x.fillRect(L+i*bw+gap,y(v),bw-2*gap,B-y(v));
+   if(d.peaks){x.fillStyle="#e8e8e8";x.fillRect(L+i*bw+gap,y(d.peaks[i])-1,bw-2*gap,2);}});}
+ if(d.target){x.strokeStyle="#3ddc84";x.lineWidth=2;x.setLineDash([6,4]);path(d.target);x.stroke();x.setLineDash([]);}
+ if(d.ref){x.strokeStyle="#ffcc33";x.lineWidth=1.8;path(d.ref);x.stroke();}
+ x.lineWidth=1;x.textAlign="left";let lx=L+6;
+ for(const [on,c,t] of [[true,"#8a9099","RTA "+d.title],[d.ref,"#ffcc33","— Frozen"],[d.target,"#3ddc84","— Target"]])
+  if(on){x.fillStyle=c;x.fillText(t,lx,T+10);lx+=x.measureText(t).width+12;}
+ x.font="bold 12px Helvetica,Arial";x.fillStyle="#ff4d4d";x.textAlign="center";
+ for(const i of fb){const t="⚠ "+d.labels[i],w=x.measureText(t).width/2;
+  x.fillText(t,Math.min(Math.max(cx(i),L+w),R-w),T+25);}
+ /* octave frequencies along the bottom, as many as fit */
+ x.font="11px Helvetica,Arial";x.fillStyle="#8a9099";x.textBaseline="top";
+ const f0=Math.log(d.fc[0]),f1=Math.log(d.fc[n-1]);let last=-99;
+ for(const [f,t] of [[31.5,"31"],[63,"63"],[125,"125"],[250,"250"],[500,"500"],[1000,"1k"],[2000,"2k"],[4000,"4k"],[8000,"8k"],[16000,"16k"]]){
+  const p=cx(0)+(Math.log(f)-f0)/(f1-f0)*(cx(n-1)-cx(0));if(p-last<28||p<L||p>R)continue;last=p;x.fillText(t,p,B+2);}
+}
+async function rpoll(){if(!rOpen)return;
+ try{const r=await fetch("/rta",{cache:"no-store"});R0=await r.json()}catch(e){R0={wait:"no connection to ServiceSPL"}}
+ drawR(R0);clearTimeout(window._rt);window._rt=setTimeout(rpoll,120);}
+layout();hpoll();rpoll();
 </script></body></html>"""
 
 
@@ -8248,6 +8468,8 @@ class WebView:
         self.state = {"value": None, "color": "#e8e8e8", "state": "off", "sub": "stopped"}
         self.api = {}
         self.hist = {"secs": 300, "pts": [], "bands": [], "warn": 95, "alarm": 100}   # for the graph, ~1/s
+        self.rta = {}                    # for the RTA; only kept up to date while a browser asks for it
+        self._rta_asked = -1e9
         page = (WEB_PAGE.replace("__SVG__", json.dumps(THUMB_SVG)).replace("__NUDGE__", json.dumps(THUMB_NUDGE))
                 .replace("__FADER__", json.dumps(FADER_SVG)).encode())
         view = self
@@ -8260,6 +8482,9 @@ class WebView:
                     body, ctype = str(view.api.get("level", "--.-")).encode(), "text/plain; charset=utf-8"
                 elif self.path.startswith("/hist"):
                     body, ctype = json.dumps(view.hist).encode(), "application/json"
+                elif self.path.startswith("/rta"):
+                    view._rta_asked = time.monotonic()
+                    body, ctype = json.dumps(view.rta).encode(), "application/json"
                 elif self.path.startswith("/data"):
                     body, ctype = json.dumps(view.state).encode(), "application/json"
                 else:
@@ -8279,6 +8504,10 @@ class WebView:
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.port = port
+
+    def rta_wanted(self):
+        """True while some browser has the RTA open (it asked in the last few seconds)."""
+        return time.monotonic() - self._rta_asked < 3.0
 
     def urls(self):
         ips = set()
@@ -9831,6 +10060,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.mini.update_view(None, T["fg"], "off", "stopped")
             if self.web:
                 self.web.state = {"value": None, "color": T["fg"], "state": "off", "sub": "stopped"}
+                self.web.rta = {}
             if self.menubar_meter:
                 self.menubar_meter.set(None, None)
             self.status.showMessage("Stopped")
@@ -10213,9 +10443,10 @@ class MainWindow(QtWidgets.QMainWindow):
             if entry.get("report", True):
                 self.new_session(confirm=False)
             self.sched_key = active
-            if entry.get("pco_st"):         # Planning Center folder: today's / the next plan, followed Live
+            if entry.get("pco_st"):         # Planning Center: the chosen plan (or today's / the next), followed Live
                 try:
-                    label = self.pco_panel.use_upcoming(entry["pco_st"])
+                    label = self.pco_panel.use_plan(entry["pco_st"], entry.get("pco_plan"),
+                                                    entry.get("pco_plan_label", ""))
                     self.add_event(f"Planning Center plan: {label}")
                 except Exception as ex:
                     self.add_event(f"Planning Center plan not picked: {pco_error_text(ex)}", "alarm")
