@@ -23,7 +23,7 @@ except Exception:  # PortAudio missing -> simulator only
     sd = None
 
 APP_NAME = "ServiceSPL"
-APP_VERSION = "2.5.1"
+APP_VERSION = "2.5.2"
 if sys.platform == "darwin":
     _CFG_BASE = os.path.expanduser("~/Library/Application Support")
 else:
@@ -4619,6 +4619,26 @@ if sys.platform == "darwin":
         _NSStatusTarget = None
 
 
+_awake = [None]
+
+
+def keep_awake():
+    """Mac: opt out of App Nap. macOS slows down the timers of an app whose window is covered or in the background,
+    which is just when the web view, mini meter, menu bar, Companion and the schedule are in use. The Mac can still
+    go to sleep by itself. True when it took."""
+    if sys.platform != "darwin":
+        return False
+    if _awake[0] is None:
+        try:
+            from Foundation import NSProcessInfo
+            user_initiated_allowing_sleep, latency_critical = 0x00FFFFFF & ~(1 << 20), 0xFF00000000
+            _awake[0] = NSProcessInfo.processInfo().beginActivityWithOptions_reason_(   # held until the app quits
+                user_initiated_allowing_sleep | latency_critical, "Live sound level metering")
+        except Exception:
+            return False
+    return _awake[0] is not None
+
+
 class MenuBarMeter:
     """Mac: live '● 87.3' text in the menu bar (green / yellow / red dot). Elsewhere: a tray icon."""
     def __init__(self, main):
@@ -8379,7 +8399,10 @@ body.p #thumb{height:min(44vh,18vw)} body.p #val{font-size:min(36vh,14vw)} body.
  body.r.g #wrap{height:42vh} body.r.g #panels{height:58vh;flex-direction:column;gap:1vh}
  body.r.g #thumb{height:min(16vh,24vw)} body.r.g #val{font-size:min(15vh,22vw)} body.r.g #sub{font-size:min(3vh,3.4vw)}
 }
+#speed{position:fixed;left:0;bottom:0;background:#000c;color:#ffcc33;font:13px Menlo,Consolas,monospace;
+  padding:4px 10px;display:none;z-index:3}
 </style></head><body>
+<div id="speed"></div>
 <div id="rec">● REC</div>
 <div id="wrap"><div id="thumb"></div><div id="right"><div id="val">--.-</div><div id="sub">connecting…</div></div></div>
 <div id="panels"><div id="rta"><canvas id="rv"></canvas></div><div id="graph"><canvas id="cv"></canvas></div></div>
@@ -8399,14 +8422,31 @@ function set(id,k,v){const e=document.getElementById(id),o=k==="text"?e:e.style,
    The next request waits for the drawing, so a slow computer gets fewer frames, not a backlog.
    Rests while the tab is hidden. */
 let busy=false,pt=0;
+/* speed readout: press S, or add ?speed to the address. Shows which part is slow: the app, the network or the page. */
+let spOn=location.search.includes("speed"),spN=0,spT=performance.now(),spReq=0,spDraw=0,spApp=null;
+addEventListener("keydown",e=>{if(e.key==="s"||e.key==="S"){spOn=!spOn;set("speed","display",spOn?"block":"none")}});
+function speed(){const t=performance.now();if(t-spT<1000)return;const a=spApp||{};
+ set("speed","display",spOn?"block":"none");
+ set("speed","text","v"+(a.version||"?")+" | app "+(a.rate??"?")+"/s, longest wait "+maxApp+" ms | network "+
+  Math.round(spReq)+" ms, "+stalls+" stalls | page "+Math.round(spN*1000/(t-spT))+"/s, drawing "+spDraw.toFixed(1)+" ms");
+ spN=0;spT=t;spReq=spDraw=0;}
+/* A request that hangs (a lost Wi-Fi packet can hold one up for seconds) is dropped and asked again on a new connection. */
+const GIVE_UP=700;let okT=performance.now(),stalls=0,maxApp=0;
+async function getJ(u){const c=new AbortController(),k=setTimeout(()=>c.abort(),GIVE_UP);
+ try{const r=await fetch(u,{cache:"no-store",signal:c.signal});return await r.json()}finally{clearTimeout(k)}}
 async function poll(){if(busy)return;busy=true;clearTimeout(pt);const t0=performance.now(),want=rOpen;
- try{const r=await fetch(want?"/data?rta":"/data",{cache:"no-store"});const d=await r.json();
+ try{const d=await getJ("/data"+(want?"?rta":"?")+(spOn?"&speed":""));okT=performance.now();
+  spReq=Math.max(spReq,performance.now()-t0);spApp=d.speed;
+  if(d.speed&&d.speed.gap)maxApp=Math.max(maxApp,d.speed.gap);
   set("val","text",d.value==null?"--.-":d.value.toFixed(1));set("val","color",d.color);
   set("sub","text",d.sub);thumb(d.state);set("rec","display",d.rec?"block":"none");
   if(want)R0=d.rta;}
- catch(e){set("sub","text","no connection to ServiceSPL");set("val","color","#8a9099");thumb("off");
-  R0={wait:"no connection to ServiceSPL"};}
- if(rOpen&&R0&&!document.hidden){await new Promise(requestAnimationFrame);if(rOpen)drawR(R0);}
+ catch(e){stalls++;                      // one miss: just ask again; 2 s without an answer: say so
+  if(performance.now()-okT>2000){set("sub","text","no connection to ServiceSPL");set("val","color","#8a9099");
+   thumb("off");R0={wait:"no connection to ServiceSPL"};}}
+ if(rOpen&&R0&&!document.hidden){await new Promise(requestAnimationFrame);const t1=performance.now();if(rOpen)drawR(R0);
+  spDraw=Math.max(spDraw,performance.now()-t1);}
+ spN++;if(spOn)speed();
  busy=false;if(!document.hidden)pt=setTimeout(poll,Math.max(15,(rOpen?50:100)-(performance.now()-t0)));}
 document.addEventListener("visibilitychange",()=>{if(!document.hidden){poll();hpoll();}});
 let gOpen=false,rOpen=true,H0=null,R0=null;      // the RTA starts open, the graph closed
@@ -8448,7 +8488,7 @@ function draw(h){const cv=canvas("cv");if(!cv)return;const [x,W,H]=cv;
   if(pen)x.lineTo(X(t),y(v));else{x.moveTo(X(t),y(v));pen=true}}
  x.stroke();x.lineWidth=1;}
 async function hpoll(){if(!gOpen||document.hidden)return;
- try{const r=await fetch("/hist",{cache:"no-store"});H0=await r.json();draw(H0)}catch(e){}
+ try{H0=await getJ("/hist");draw(H0)}catch(e){}
  clearTimeout(window._ht);window._ht=setTimeout(hpoll,1000);}
 /* same picture as the app's RTA panel: bars or line, peaks, frozen trace, target curve, feedback flags */
 function drawR(d){const cv=canvas("rv");if(!cv)return;const [x,W,H]=cv,L=34,R=W-6,T=7,B=H-16;
@@ -8499,6 +8539,7 @@ class WebView:
         self.rta = {}                    # for the RTA; only kept up to date while a browser asks for it
         self._rta_asked = -1e9
         self.closed = False
+        self.ticks = collections.deque(maxlen=60)       # when the app's main loop ran (for the speed readout)
         page = (WEB_PAGE.replace("__SVG__", json.dumps(THUMB_SVG)).replace("__NUDGE__", json.dumps(THUMB_NUDGE))
                 .replace("__FADER__", json.dumps(FADER_SVG)).encode())
         view = self
@@ -8524,6 +8565,8 @@ class WebView:
                     if "rta" in self.path:       # /data?rta: the level and the RTA in one go
                         view._rta_asked = time.monotonic()
                         d = dict(d, rta=view.rta)
+                    if "speed" in self.path:
+                        d = dict(d, speed=view.speed())
                     body, ctype = json.dumps(d).encode(), "application/json"
                 else:
                     body, ctype = page, "text/html; charset=utf-8"
@@ -8538,10 +8581,21 @@ class WebView:
             def log_message(self, *a):
                 pass
 
-        self.httpd = ThreadingHTTPServer(("0.0.0.0", port), H)
+        class Server(ThreadingHTTPServer):
+            request_queue_size = 64          # the default 5 can turn away a browser that reconnects, for seconds
+
+        self.httpd = Server(("0.0.0.0", port), H)
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.port = port
+
+    def speed(self):
+        """How well the app's main loop keeps up: runs per second (20 is normal) and the longest recent wait."""
+        now = time.monotonic()
+        t = [x for x in list(self.ticks) if now - x < 3.0]
+        gaps = [b - a for a, b in zip(t, t[1:] + [now])]
+        return {"rate": round(len(t) / max(now - t[0], 0.05)) if t else 0,
+                "gap": round(1000 * max(gaps)) if gaps else None, "version": APP_VERSION}
 
     def rta_wanted(self):
         """True while some browser has the RTA open (it asked in the last few seconds)."""
@@ -9252,7 +9306,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.update_menubar_meter()
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.tick)
+        self.timer.setTimerType(QtCore.Qt.PreciseTimer)
         self.timer.start(50)
+        keep_awake()
         self.ndi_timer = QtCore.QTimer(self)
         self.ndi_timer.timeout.connect(self.send_ndi)
         try:
@@ -10765,6 +10821,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---------- main loop
     def tick(self):
+        if self.web:
+            self.web.ticks.append(time.monotonic())
         e = self.engine
         self.meter.tick()
         now_s = int(time.time())
